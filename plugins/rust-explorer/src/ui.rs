@@ -33,6 +33,8 @@ const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "
 const TAB: i32 = 100; // + index
 const CLOSE: i32 = 200; // + index
 const CRUMB: i32 = 400; // + index: a part of the path in the address pill
+const CAP: i32 = 300; // + 0..2: minimize, maximize / restore, close (the window has no title bar: they sit in the tab row)
+const TAB_ROW: i32 = 40; // the tab row's height: its empty parts drag the window like a title bar
 
 thread_local! {
     static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each path part was painted
@@ -442,13 +444,14 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, cmds: Vec<RECT>, caps: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(8), sc(36));
-    let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
+    let caps: Vec<RECT> = (0..3).map(|i| rc(cw - (3 - i) * sc(46), 0, cw - (2 - i) * sc(46), ty1)).collect();
+    let tw = ((cw - sc(12) * 2 - sc(36) - 3 * sc(46) - sc(40)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
     let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
     let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
@@ -461,12 +464,47 @@ fn layout(cw: i32, n: usize) -> Layout {
     // command buttons only while the address pill keeps a usable width
     let cmds: Vec<RECT> = if cw >= sc(900) { (4..9).map(btn).collect() } else { vec![] };
     let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, cmds }
+    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, cmds, caps }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
+/// The invisible resize border around the window (the same as a normal window's).
+fn frame() -> (i32, i32) {
+    unsafe {
+        let p = GetSystemMetrics(SM_CXPADDEDBORDER);
+        (GetSystemMetrics(SM_CXFRAME) + p, GetSystemMetrics(SM_CYFRAME) + p)
+    }
+}
+
+/// WM_NCCALCSIZE: no title bar. The client area reaches the top edge; the sides and bottom keep the invisible resize
+/// border, and a maximized window (which hangs past the screen by that border) gives it up at the top too.
+pub unsafe fn nc_calc(h: HWND, lp: LPARAM) -> LRESULT {
+    let r = &mut (*(lp as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+    let (fx, fy) = frame();
+    r.left += fx;
+    r.right -= fx;
+    r.bottom -= fy;
+    if IsZoomed(h) != 0 { r.top += fy; }
+    0
+}
+
+/// WM_NCHITTEST of the window: the top edge resizes, the empty parts of the tab row move it (double click maximizes, right
+/// click opens the window menu), like a title bar. `def` is DefWindowProc's answer.
+pub unsafe fn nc_hit(h: HWND, lp: LPARAM, def: LRESULT) -> LRESULT {
+    if def != HTCLIENT as LRESULT { return def; }
+    let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+    ScreenToClient(h, &mut pt);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let (fx, fy) = frame();
+    (if IsZoomed(h) == 0 && pt.y < fy {
+        if pt.x < fx * 2 { HTTOPLEFT } else if pt.x >= cr.right - fx * 2 { HTTOPRIGHT } else { HTTOP }
+    } else if pt.y < sc(TAB_ROW) { HTCAPTION } else { HTCLIENT }) as LRESULT
+}
+
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
+    for (i, c) in l.caps.iter().enumerate() { if inside(c, x, y) { return CAP + i as i32; } }
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
     for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (PLUS, &l.plus)] {
@@ -595,6 +633,20 @@ unsafe fn paint_chrome(hwnd: HWND) {
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+
+    // minimize, maximize / restore, close: square like Windows 11's caption buttons, close turns red under the pointer
+    let f_cap = font(10, 400, winrust_common::style::icon_face()) as HFONT;
+    SelectObject(dc, f_cap);
+    let zoomed = IsZoomed(GetParent(hwnd)) != 0;
+    for (i, r) in l.caps.iter().enumerate() {
+        let k = CAP + i as i32;
+        let red = 0x2311E8; // #E81123
+        let t = hv(k, hot == k);
+        if t > 0.01 { fill(dc, *r, mix(pal().bg, if i == 2 { red } else { pal().hover }, t), 0); }
+        let g = match i { 0 => "\u{E921}", 1 if zoomed => "\u{E923}", 1 => "\u{E922}", _ => "\u{E8BB}" };
+        text(dc, g, *r, if i == 2 && t > 0.5 { 0xFFFFFF } else { pal().text }, DT_CENTER);
+    }
+    DeleteObject(f_cap);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
@@ -739,6 +791,26 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_ERASEBKGND => return 1,
         WM_SIZE => { place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_NCHITTEST => {
+            // the top edge and the empty parts of the tab row belong to the window (resize / move: see nc_hit)
+            let mut pt = POINT { x, y };
+            ScreenToClient(h, &mut pt);
+            let (_, fy) = frame();
+            if (IsZoomed(GetParent(h)) == 0 && pt.y < fy) || (pt.y < sc(TAB_ROW) && hit(&layout_now(), pt.x, pt.y) == NONE) {
+                return HTTRANSPARENT as LRESULT;
+            }
+            return HTCLIENT as LRESULT;
+        }
+        WM_LBUTTONUP => {
+            // a caption button acts on release over it, like Windows'
+            let k = hit(&layout_now(), x, y);
+            if (CAP..CAP + 3).contains(&k) && PRESS.get().0 == k {
+                let p = GetParent(h);
+                let cmd = match k - CAP { 0 => SC_MINIMIZE, 1 if IsZoomed(p) != 0 => SC_RESTORE, 1 => SC_MAXIMIZE, _ => SC_CLOSE };
+                HOT.set(NONE);
+                PostMessageW(p, WM_SYSCOMMAND, cmd as usize, 0);
+            }
+        }
         WM_MOUSEMOVE => {
             let k = match hit(&layout_now(), x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -767,6 +839,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
+            if (CAP..CAP + 3).contains(&k) { return 0; } // acts on release (WM_LBUTTONUP)
             let (act, idx) = match k {
                 k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),

@@ -871,14 +871,20 @@ fn ask(d: char, q: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them
-/// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
-/// Never call with ST borrowed.
+/// Fills the list with search hits from the open folder and the folders in it. A drive's root asks that drive's index
+/// service; with no folder open (the drives list) every drive's service is asked; any other folder is walked. Rows hold
+/// absolute paths, so joining them onto the current dir still yields the right file. Blocks the UI for the duration of the
+/// query. Never call with ST borrowed.
 fn search(h: HWND, q: &str) {
     let mut rows = vec![];
     let mut more = String::new();
-    let mut indexed = false; // some drive had a rust-search service
-    for d in 'A'..='Z' {
+    let mut indexed = false; // the drive had a rust-search service
+    let dir = cur_dir();
+    let everywhere = dir.as_os_str().is_empty();
+    let drives: Vec<char> = if everywhere { ('A'..='Z').collect() } else if dir.parent().is_none() {
+        dir.to_string_lossy().chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect()
+    } else { vec![] };
+    for d in drives {
         let Some(reply) = ask(d, q) else { continue };
         indexed = true;
         for line in reply.lines() {
@@ -889,13 +895,13 @@ fn search(h: HWND, q: &str) {
     }
     if !indexed {
         // no rust-search installed: look through the current folder and below instead
-        let (local, cut, flipped) = local_search(&cur_dir(), q);
+        let (local, cut, flipped) = local_search(&dir, q);
         if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", flip_layout(q)); } // typed in the wrong layout: shown what was meant
         rows = local;
         if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围"); }
     }
     let n = rows.len();
-    let where_ = if indexed { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）") };
+    let where_ = if everywhere { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）") };
     let title = if n == 0 {
         tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", q, where_, "")
     } else {
@@ -1965,6 +1971,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); }
             return 0;
         }
+        // the file manager has no title bar: its tab row is one (minimize / maximize / close sit there, see ui::nc_calc)
+        if !desk() && m == WM_NCCALCSIZE && wp != 0 { return ui::nc_calc(h, lp); }
+        if !desk() && m == WM_NCHITTEST { return ui::nc_hit(h, lp, DefWindowProcW(h, m, wp, lp)); }
         match m {
             WM_CREATE => {
                 let inst = GetModuleHandleW(ptr::null());
