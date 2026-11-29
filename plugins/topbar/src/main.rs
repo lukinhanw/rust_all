@@ -531,13 +531,40 @@ unsafe fn show_tip(s: String, cx: i32) {
 thread_local! {
     static SW_MON: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // the monitor it is shown on
     static SW_CARDS: RefCell<(Vec<RECT>, Vec<isize>)> = const { RefCell::new((Vec::new(), Vec::new())) }; // card rects, DWM previews
+    // windows in the order they were activated, the most recent last (EVENT_SYSTEM_FOREGROUND). The z-order alone is not
+    // the order of use: always-on-top windows sit in front of it whatever was used last
+    static MRU: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A window came to the front: it goes first in Alt+Tab (and the one before it second), like Windows. A minimized one goes
+/// to the back, also like Windows.
+unsafe fn mru_note(w: HWND, minimized: bool) {
+    let root = GetAncestor(w, GA_ROOTOWNER);
+    MRU.with_borrow_mut(|m| {
+        m.retain(|&x| x != w && x != root && IsWindow(x) != 0);
+        if !minimized {
+            if !root.is_null() && root != w {
+                m.push(root); // a dialog in front: its app's window counts as used too
+            }
+            m.push(w);
+        }
+        if m.len() > 512 {
+            m.drain(..m.len() - 512);
+        }
+    });
+}
+
+/// Alt+Tab's order: most recently activated first; windows not activated since the bar started keep their z-order after them.
+fn mru_sort(v: &mut [HWND], mru: &[HWND]) {
+    v.sort_by_key(|w| mru.iter().rev().position(|x| x == w).unwrap_or(usize::MAX));
 }
 
 unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
         let mut v: Vec<HWND> = Vec::new();
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
+        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
+        MRU.with_borrow(|m| mru_sort(&mut v, m)); // the active window first, then the one used before it
         // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
         let mut mon = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         if i18n::style::alttab_per_monitor() && !v.is_empty() {
@@ -1796,8 +1823,13 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            mru_note(w, false);
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
+        }
+        0x0016 => {
+            mru_note(w, true); // minimize start
+            top() || known()
         }
         0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
         0x800C => !known() && top(), // title set: a window with no title had no button yet
@@ -3305,6 +3337,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alt_tab_puts_the_last_used_window_first_and_the_one_before_it_second() {
+        let h = |n: usize| n as windows_sys::Win32::Foundation::HWND;
+        let mut v = vec![h(9), h(1), h(2), h(3), h(8)]; // z-order: 9 is always on top, 8 never activated
+        super::mru_sort(&mut v, &[h(9), h(1), h(3), h(2)]); // activated 9, 1, 3, then 2 last
+        assert_eq!(v, vec![h(2), h(3), h(1), h(9), h(8)]);
+    }
+
     #[test]
     fn magnet_picks_the_nearest_edge_within_reach() {
         let r = windows_sys::Win32::Foundation::RECT { left: 105, top: 50, right: 505, bottom: 350 };
