@@ -30,6 +30,7 @@ mod shot;
 mod lang;
 mod settings;
 mod thumbs;
+mod menubar; // the dock style's menu bar at the top of the screen
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -89,10 +90,6 @@ unsafe fn bar_pos() -> (i32, i32) {
 unsafe fn side_x(w: i32) -> i32 {
     if i18n::style::side() == i18n::style::Side::Left { bar_h() + sc(8) } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() - sc(8) - w }
 }
-/// Length of the bar's long axis: the screen height for a side bar, the width otherwise.
-unsafe fn axis_len() -> i32 {
-    GetSystemMetrics(if vert() { SM_CYSCREEN } else { SM_CXSCREEN })
-}
 /// Gap under the floating dock.
 fn dock_gap() -> i32 {
     if dock() { sc(8) } else { 0 }
@@ -101,7 +98,9 @@ fn dock_gap() -> i32 {
 unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);
     if dock() {
-        let w = (cx * 3 / 5).max(sc(720)).min(cx);
+        // as wide as its buttons (Start and the apps), like the macOS dock
+        let n = BTNS.with_borrow(|b| b.len()) as i32;
+        let w = (n * (dock_bw() + sc(4)) - sc(4) + 2 * sc(DOCK_PAD)).max(sc(120)).min(cx);
         ((cx - w) / 2, w)
     } else {
         (0, cx)
@@ -113,7 +112,7 @@ unsafe fn bar_y() -> i32 {
 }
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 unsafe fn pop_y(h: i32) -> i32 {
-    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_h() + sc(8) } else { bar_top() - sc(8) - h }
+    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_h() + sc(8) } else if menubar::from_top() { menubar::height() + sc(8) } else { bar_top() - sc(8) - h }
 }
 const GOOD: u32 = winrust_common::style::GOOD;
 const BAD: u32 = winrust_common::style::BAD;
@@ -126,7 +125,11 @@ const BAR_H: i32 = 40;
 const NONE: i32 = -1;
 const SEARCH: i32 = -10;
 const TASKVIEW: i32 = -14; // Task View button (virtual desktops), right of search (#83)
-const LEAD: i32 = 2; // slots before Start: search, Task View
+/// Slots before Start: search and Task View (on the menu bar in the dock style, so none in the dock).
+fn lead() -> i32 {
+    if dock() { 0 } else { 2 }
+}
+const DOCK_PAD: i32 = 8; // the dock's padding left and right of its buttons
 const CLOCK: i32 = -4;
 const LANG: i32 = -6;
 const WIFI_I: i32 = -7;
@@ -293,8 +296,7 @@ unsafe fn fly_toggle() {
     let (_, fw, fh) = fly_size();
     FHOT.set(-1);
     let scr = GetSystemMetrics(SM_CXSCREEN);
-    let (bx, bw) = bar_x_w();
-    let cx = bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12); // above the chevron
+    let cx = tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), TAPP); // above the chevron (below it on the menu bar)
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
     let (x, y) = if vert() { (side_x(fw), (cx - fh / 2).clamp(sc(8), GetSystemMetrics(SM_CYSCREEN) - fh - sc(8))) } else { ((cx - fw / 2).clamp(sc(8), scr - fw - sc(8)), pop_y(fh)) };
     TF_ANIM.set((now_ms(), x, y));
@@ -308,7 +310,7 @@ unsafe fn fly_toggle() {
 /// How far the tray flyout still is from its place at opening progress `e` (0..1): it rises toward the bar's far side.
 unsafe fn tf_slide(e: f32) -> i32 {
     let d = ((1.0 - e) * sc(14) as f32) as i32;
-    if at_top() { -d } else { d }
+    if at_top() || menubar::from_top() { -d } else { d }
 }
 
 /// Opening progress 0..1 of the tray flyout, eased, and of its icon `n` (each one starts 25 ms after the previous).
@@ -522,7 +524,8 @@ unsafe fn show_tip(s: String, cx: i32) {
         return;
     }
     let x = (cx - w / 2).clamp(sc(4), GetSystemMetrics(SM_CXSCREEN) - w - sc(4));
-    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let y = if at_top() { bar_h() - bar_off() + sc(6) } else if menubar::from_top() { menubar::height() + sc(6) } else { bar_top() + bar_off() - h - sc(6) };
+    SetWindowPos(tw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(tw, null(), 1);
 }
 
@@ -777,7 +780,7 @@ unsafe fn place(hwnd: HWND) {
     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
     {
-        set_work_area(if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } });
+        set_work_area(if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: if dock() && !i18n::style::autohide() { menubar::height() } else { 0 }, right: cx, bottom: ab.rc.top } });
     }
     let (x, w) = bar_x_w();
     // a plain strip; the dock gets Windows 11's rounded corners instead of a region (see glass)
@@ -787,7 +790,22 @@ unsafe fn place(hwnd: HWND) {
     } else {
         SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE);
     }
+    menubar::place();
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// The dock grows and shrinks with its buttons (an app opened or closed).
+unsafe fn fit_dock(hwnd: HWND) {
+    if !dock() {
+        return;
+    }
+    let mut r: RECT = zeroed();
+    GetWindowRect(hwnd, &mut r);
+    let (x, w) = bar_x_w();
+    if r.right - r.left != w {
+        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE);
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 thread_local! {
@@ -804,24 +822,29 @@ pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
-        #[repr(C)]
-        struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
-        #[repr(C)]
-        struct Data { attr: i32, data: *mut Accent, size: usize }
-        let f = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), c"SetWindowCompositionAttribute".as_ptr() as *const u8);
-        if let Some(f) = f {
-            let set: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(f);
-            let mut a = Accent { state: if on { 3 } else { 0 }, flags: 0, color: 0, anim: 0 }; // 3 = ACCENT_ENABLE_BLURBEHIND
-            set(hwnd, &mut Data { attr: 19, data: &mut a, size: size_of::<Accent>() }); // 19 = WCA_ACCENT_POLICY
-        }
-        // the blur ignores the window region (it filled the whole rectangle behind the pill: a square shadow); Windows 11's
-        // own rounded corners do clip it. Without the 1 px window border DWM would draw around them
-        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-        let (corner, border): (i32, u32) = if on { (2, 0xFFFF_FFFE) } else { (0, 0xFFFF_FFFF) }; // DWMWCP_ROUND, DWMWA_COLOR_NONE / defaults
-        DwmSetWindowAttribute(hwnd, 33, &corner as *const _ as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
-        DwmSetWindowAttribute(hwnd, 34, &border as *const _ as _, 4); // DWMWA_BORDER_COLOR
+        blur_behind(hwnd, on, true);
     }
     on
+}
+
+/// DWM blurs what is behind `hwnd` (the undocumented accent policy), or stops. The blur ignores the window region (it
+/// filled the whole rectangle behind the pill: a square shadow); with `round`, Windows 11's own rounded corners clip it,
+/// without the 1 px window border DWM would draw around them.
+pub(crate) unsafe fn blur_behind(hwnd: HWND, on: bool, round: bool) {
+    #[repr(C)]
+    struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
+    #[repr(C)]
+    struct Data { attr: i32, data: *mut Accent, size: usize }
+    let f = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), c"SetWindowCompositionAttribute".as_ptr() as *const u8);
+    if let Some(f) = f {
+        let set: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(f);
+        let mut a = Accent { state: if on { 3 } else { 0 }, flags: 0, color: 0, anim: 0 }; // 3 = ACCENT_ENABLE_BLURBEHIND
+        set(hwnd, &mut Data { attr: 19, data: &mut a, size: size_of::<Accent>() }); // 19 = WCA_ACCENT_POLICY
+    }
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let (corner, border): (i32, u32) = if on && round { (2, 0xFFFF_FFFE) } else { (0, 0xFFFF_FFFF) }; // DWMWCP_ROUND, DWMWA_COLOR_NONE / defaults
+    DwmSetWindowAttribute(hwnd, 33, &corner as *const _ as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
+    DwmSetWindowAttribute(hwnd, 34, &border as *const _ as _, 4); // DWMWA_BORDER_COLOR
 }
 
 /// Glass alpha for the bar picture `px` drawn over its plain background `bg` (both BGRA, same size): the untouched
@@ -1505,14 +1528,28 @@ struct Layout {
     clock: (i32, i32),
 }
 
+/// Width of a dock button.
+fn dock_bw() -> i32 {
+    sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3])
+}
+
 fn layout(w: i32) -> Layout {
+    if dock() {
+        // the dock: Start and the apps only (the rest is on the menu bar)
+        return Layout { x0: sc(DOCK_PAD), bw: dock_bw(), gap: sc(4), power: (w, w), apps: (w, w), sys: (w, w), clock: (w, w) };
+    }
+    full_layout(w, 90)
+}
+
+/// The whole bar's layout (`clock_w`: the clock's width, before scaling).
+fn full_layout(w: i32, clock_w: i32) -> Layout {
     let gap = sc(4);
-    let clock = (w - sc(96), w - sc(6));
+    let clock = (w - sc(6 + clock_w), w - sc(6));
     let power = (clock.0 - sc(4) - sc(32) * POWER_KEYS.len() as i32, clock.0 - sc(4));
     let sys = (power.0 - sc(4) - sc(150 + if BAT.get().0 >= 0 { 66 } else { 0 }), power.0 - sc(4));
     let apps = (sys.0 - sc(24) * tray_count() as i32, sys.0);
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
-    let n = BTNS.with_borrow(|b| b.len()) as i32 + LEAD; // + the search and Task View slots
+    let n = BTNS.with_borrow(|b| b.len()) as i32 + lead(); // + the search and Task View slots
     let bw = (((w - 2 * margin + gap) / n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     // the whole row is centered, open windows included, like the Windows 11 taskbar: each new button moves the group half a
     // slot left (centering only search + Start + pins pushed a full bar of windows off to the right)
@@ -1526,9 +1563,21 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
     let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
-    if x < sc(GEAR_X.0 + GEAR_X.1) {
-        return GEAR;
+    if !dock() {
+        if x < sc(GEAR_X.0 + GEAR_X.1) {
+            return GEAR;
+        }
+        if x >= l.apps.0 {
+            return hit_right(&l, x);
+        }
     }
+    let n = BTNS.with_borrow(|b| b.len()) as i32 + lead();
+    let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else if i < lead() { [SEARCH, TASKVIEW][i as usize] } else { i - lead() }
+}
+
+/// The bar's right end (tray icons, system group, power buttons, clock) under x along the bar.
+fn hit_right(l: &Layout, x: i32) -> i32 {
     if x >= l.clock.1 {
         return SHOWDESK;
     }
@@ -1545,9 +1594,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.apps.0 {
         return TAPP + (x - l.apps.0) / sc(24);
     }
-    let n = BTNS.with_borrow(|b| b.len()) as i32 + LEAD;
-    let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else if i == 0 { SEARCH } else if i == 1 { TASKVIEW } else { i - LEAD }
+    NONE
 }
 
 // ---------- animation ----------
@@ -1657,6 +1704,7 @@ unsafe fn bar_step(hwnd: HWND) {
     }
     let (px, py) = bar_pos();
     SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    menubar::follow(p);
     if p == target {
         KillTimer(hwnd, 5);
         if p == 0.0 {
@@ -1872,6 +1920,7 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let relevant = match ev {
         0x0003 => {
             mru_note(w, false);
+            menubar::dirty(); // it shows the app in front
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
@@ -1880,7 +1929,12 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
             top() || known()
         }
         0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
-        0x800C => !known() && top(), // title set: a window with no title had no button yet
+        0x800C => {
+            if w == GetForegroundWindow() {
+                menubar::dirty(); // its title is on the menu bar
+            }
+            !known() && top() // title set: a window with no title had no button yet
+        }
         _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
     };
     if relevant && !WIN_DIRTY.replace(true) {
@@ -1935,7 +1989,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().enumerate() {
-            let y = l.x0 + (i as i32 + LEAD) * (l.bw + l.gap);
+            let y = l.x0 + (i as i32 + lead()) * (l.bw + l.gap);
             let r = cell(y, l.bw);
             let mid = y + l.bw / 2;
             let act = b.wins.contains(&fg);
@@ -2105,109 +2159,11 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     fonts
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = zeroed();
-    let wdc = BeginPaint(hwnd, &mut ps);
-    let mut cr: RECT = zeroed();
-    GetClientRect(hwnd, &mut cr);
-    let h = cr.bottom;
-    BUSY.set(false);
-    // glass (the dock): drawn into 32-bit pixels that get their alpha afterwards, see glass_alpha
-    let glassy = GLASS.get();
-    let dib = |w: i32, h: i32| {
-        let mut bi: BITMAPINFO = zeroed();
-        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
-        let mut bits = null_mut();
-        let b = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        (b, bits as *mut u8)
-    };
-    let (dc, (bmp, bits)) = (CreateCompatibleDC(wdc), if glassy { dib(cr.right, h) } else { (CreateCompatibleBitmap(wdc, cr.right, h), null_mut()) });
-    let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
-    let of = SelectObject(dc, f_txt);
-
-    'horiz: {
-
-    if vert() {
-        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
-        break 'horiz;
-    }
-    let l = layout(cr.right);
-    let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
-    let mid = (top + bot) / 2;
+/// The right end of a horizontal bar: tray icons, language, network, volume, battery, the power buttons and the clock.
+/// `clock`: one line of text instead of the time over the date (the menu bar, whose popups open below it).
+unsafe fn paint_right(dc: HDC, l: &Layout, top: i32, bot: i32, mid: i32, fonts: [HFONT; 4], hot: i32, clock: Option<String>) {
+    let [f_txt, f_small, f_glyph, f_bold] = fonts;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
-    let hot = HOT.get();
-    let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
-
-    // the gear at the left end: the Style menu
-    let gr = RECT { left: sc(GEAR_X.0), top, right: sc(GEAR_X.0 + GEAR_X.1), bottom: bot };
-    glow(dc, GEAR, hot == GEAR, gr, pal().bg, pal().hover, sc(8));
-    SelectObject(dc, f_glyph);
-    text(dc, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-
-    // search button (left of Start)
-    let sb = RECT { left: l.x0, top, right: l.x0 + l.bw, bottom: bot };
-    glow(dc, SEARCH, hot == SEARCH, sb, pal().bg, pal().hover, sc(8));
-    SelectObject(dc, f_glyph);
-    text(dc, "\u{E721}", sb, if hot == SEARCH { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-    let tb = RECT { left: l.x0 + l.bw + l.gap, top, right: l.x0 + 2 * l.bw + l.gap, bottom: bot };
-    glow(dc, TASKVIEW, hot == TASKVIEW, tb, pal().bg, pal().hover, sc(8));
-    text(dc, "\u{E7C4}", tb, if hot == TASKVIEW { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-
-    // Start, pinned apps, open windows (center)
-    BTNS.with_borrow(|btns| {
-        for (i, b) in btns.iter().enumerate() {
-            let x = l.x0 + (i as i32 + LEAD) * (l.bw + l.gap);
-            let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
-            let act = b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
-            }
-            if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
-            }
-            if i == 0 {
-                // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
-                let t = ((sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
-                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
-                let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
-                for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
-                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
-                }
-                continue;
-            }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
-            let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            // squeezes on click, grows in when new, lifts a pixel on hover
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
-            if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
-            }
-            if !b.wins.is_empty() {
-                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
-                let py = bot - sc(4);
-                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (l.bw - pw) / 2, top: py, right: x + (l.bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
-                if b.wins.len() > 1 {
-                    // a second, shorter pill: more than one window behind this button
-                    fill(dc, RECT { left: x + (l.bw + pw) / 2 + sc(2), top: py, right: x + (l.bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
-                }
-            }
-        }
-    });
-
     // a hairline between the app buttons and the tray side
     fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
 
@@ -2217,7 +2173,7 @@ unsafe fn paint(hwnd: HWND) {
     let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
     let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
     let cc = cell(l.apps.0, sc(24));
-    chevron(dc, (cc.left + cc.right) / 2, mid, sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+    chevron(dc, (cc.left + cc.right) / 2, mid, sc(5), if at_top() || clock.is_some() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
@@ -2266,11 +2222,130 @@ unsafe fn paint(hwnd: HWND) {
     // time (semibold) over the date (dimmed)
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
+    if let Some(c) = clock {
+        SelectObject(dc, f_bold);
+        text(dc, &c, cb, pal().text, DT_CENTER);
+        return;
+    }
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let wdc = BeginPaint(hwnd, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let h = cr.bottom;
+    BUSY.set(false);
+    // glass (the dock): drawn into 32-bit pixels that get their alpha afterwards, see glass_alpha
+    let glassy = GLASS.get();
+    let dib = |w: i32, h: i32| {
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
+        let mut bits = null_mut();
+        let b = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        (b, bits as *mut u8)
+    };
+    let (dc, (bmp, bits)) = (CreateCompatibleDC(wdc), if glassy { dib(cr.right, h) } else { (CreateCompatibleBitmap(wdc, cr.right, h), null_mut()) });
+    let old = SelectObject(dc, bmp);
+    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
+    let of = SelectObject(dc, f_txt);
+
+    'horiz: {
+
+    if vert() {
+        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+        break 'horiz;
+    }
+    let l = layout(cr.right);
+    let fg = GetForegroundWindow();
+    let (top, bot) = (sc(4), h - sc(4));
+    let mid = (top + bot) / 2;
+    let hot = HOT.get();
+    let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
+
+    if dock() {
+        menubar::dirty_if(view_sig()); // the menu bar shows the clock, volume, network... it repaints when they change
+    }
+    // the gear at the left end: the Style menu (on the menu bar in the dock style, like search and Task View)
+    if !dock() {
+    let gr = RECT { left: sc(GEAR_X.0), top, right: sc(GEAR_X.0 + GEAR_X.1), bottom: bot };
+    glow(dc, GEAR, hot == GEAR, gr, pal().bg, pal().hover, sc(8));
+    SelectObject(dc, f_glyph);
+    text(dc, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+
+    // search button (left of Start)
+    let sb = RECT { left: l.x0, top, right: l.x0 + l.bw, bottom: bot };
+    glow(dc, SEARCH, hot == SEARCH, sb, pal().bg, pal().hover, sc(8));
+    SelectObject(dc, f_glyph);
+    text(dc, "\u{E721}", sb, if hot == SEARCH { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+    let tb = RECT { left: l.x0 + l.bw + l.gap, top, right: l.x0 + 2 * l.bw + l.gap, bottom: bot };
+    glow(dc, TASKVIEW, hot == TASKVIEW, tb, pal().bg, pal().hover, sc(8));
+    text(dc, "\u{E7C4}", tb, if hot == TASKVIEW { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+
+    }
+
+    // Start, pinned apps, open windows (center)
+    BTNS.with_borrow(|btns| {
+        for (i, b) in btns.iter().enumerate() {
+            let x = l.x0 + (i as i32 + lead()) * (l.bw + l.gap);
+            let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
+            let act = b.wins.contains(&fg);
+            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
+            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
+            if th > 0.01 || ta > 0.01 || tp > 0.0 {
+                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+            }
+            if att {
+                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+            }
+            if i == 0 {
+                // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
+                let t = ((sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
+                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
+                let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
+                for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
+                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
+                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+                }
+                continue;
+            }
+            let ic = match b.pin {
+                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                None => b.icon,
+            };
+            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
+            // squeezes on click, grows in when new, lifts a pixel on hover
+            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            if !ic.is_null() {
+                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+            }
+            if !b.wins.is_empty() {
+                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
+                let py = bot - sc(4);
+                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
+                fill(dc, RECT { left: x + (l.bw - pw) / 2, top: py, right: x + (l.bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
+                if b.wins.len() > 1 {
+                    // a second, shorter pill: more than one window behind this button
+                    fill(dc, RECT { left: x + (l.bw + pw) / 2 + sc(2), top: py, right: x + (l.bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
+                }
+            }
+        }
+    });
+
+    if dock() {
+        break 'horiz; // the dock keeps only Start and the apps: the rest is on the menu bar
+    }
+    paint_right(dc, &l, top, bot, mid, [f_txt, f_small, f_glyph, f_bold], hot, None);
     }
 
     if glassy && !bits.is_null() && cr.right > 0 && h > 0 {
@@ -3039,7 +3114,7 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     let exe = exe_of(w);
     let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
     let x = match i {
-        Some(i) => l.x0 + (i as i32 + LEAD) * (l.bw + l.gap),
+        Some(i) => l.x0 + (i as i32 + lead()) * (l.bw + l.gap),
         None => (l.x0 + l.apps.0) / 2, // no button (yet): the middle of the bar
     };
     if vert() {
@@ -3053,8 +3128,16 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
 
 /// Screen x of the middle of a bar element, for its tooltip and menus.
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
+    if dock() && menubar::owns(h) {
+        return menubar::cx(h);
+    }
     // along the bar: screen x for a bottom bar, screen y for a side bar
-    (if vert() { 0 } else { bar_x_w().0 }) + match h {
+    (if vert() { 0 } else { bar_x_w().0 }) + tip_x(l, h)
+}
+
+/// A bar element's middle along the bar, from the bar's start.
+fn tip_x(l: &Layout, h: i32) -> i32 {
+    match h {
         GEAR => sc(GEAR_X.0 + GEAR_X.1 / 2),
         SEARCH => l.x0 + l.bw / 2,
         TASKVIEW => l.x0 + (l.bw + l.gap) + l.bw / 2,
@@ -3066,7 +3149,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         VOL_I => l.sys.0 + sc(90),
         BAT_I => l.sys.0 + sc(130),
         t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
-        i => l.x0 + (i + LEAD) * (l.bw + l.gap) + l.bw / 2,
+        i => l.x0 + (i + lead()) * (l.bw + l.gap) + l.bw / 2,
     }
 }
 
@@ -3148,7 +3231,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
-        WIN_START => fly::toggle(fly::Kind::Start),
+        WIN_START => {
+            menubar::set_from_top(false); // Start opens over the dock
+            fly::toggle(fly::Kind::Start);
+        }
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
@@ -3160,6 +3246,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP => clip::start(),
         CLIPHIST => cliphist::show(),
         VOLKEY => {
+            menubar::set_from_top(dock()); // the speaker is on the menu bar in the dock style
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
             KillTimer(hwnd, 2);
             show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I));
@@ -3173,6 +3260,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WIN_DIRTY.set(false);
             hide_taskbar_if_shown();
             refresh_windows();
+            fit_dock(hwnd);
             repaint_if_changed(hwnd, false);
         }
         WM_TIMER => {
@@ -3182,9 +3270,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 refresh_windows(); // safety net for a window event the hook did not report
             }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
+            fit_dock(hwnd);
             repaint_if_changed(hwnd, true);
         }
         WM_MOUSEMOVE => {
+            menubar::set_from_top(false);
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
@@ -3202,6 +3292,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_MOUSEWHEEL => {
+            menubar::set_from_top(dock());
             add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
             press(VOL_I); // the speaker flashes so it is clear what the wheel changed
             KillTimer(hwnd, 2);
@@ -3212,6 +3303,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            menubar::set_from_top(false);
             let x = (lp & 0xffff) as i16 as i32;
             let h = hit(hwnd, x, (lp >> 16) as i16 as i32);
             let x = if vert() { (lp >> 16) as i16 as i32 } else { x }; // position along the bar
@@ -3357,6 +3449,7 @@ fn main() {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumbs::pv_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: pvc.as_ptr(), ..zeroed() });
         thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
         cliphist::init(hi); // listens to the clipboard from now on, for Win+V
+        menubar::create(hi);
         OLD_STATE.set(remember_taskbar_state());
         appbar_new(hwnd);
         // Only when explorer's taskbar is absent: with it running its own registration stays. If it is still up now
