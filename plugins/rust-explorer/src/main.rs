@@ -508,6 +508,7 @@ unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     else if is_dir { load(h, p) }
     else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() { load(h, p) } // a zip opens like a folder; "Extract here" is in its menu
     else if let Some(exe) = tool("photoview").filter(|_| is_pic(&p)) { let _ = std::process::Command::new(exe).arg(&p).spawn(); }
+    else if sh::open_unassociated(h, &p) {}
     else {
         // like Explorer: the exe starts in its own folder (games look for files next to it)
         let dir = p.parent().map(|d| w(&d.to_string_lossy()));
@@ -1453,12 +1454,41 @@ mod sh {
         Some(String::from_utf16_lossy(&buf[..n]))
     }
 
+    fn ext_of(path: &std::path::Path) -> String {
+        path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".into())
+    }
+
+    /// The file's type has no app: no open command, or only Windows' chooser (OpenWith.exe).
+    fn no_app(path: &std::path::Path) -> bool {
+        let ext: Vec<u16> = ext_of(path).encode_utf16().chain([0]).collect();
+        let (mut buf, mut n) = ([0u16; 1024], 1024u32);
+        let found = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_COMMAND, PCWSTR(ext.as_ptr()), PCWSTR::null(), Some(PWSTR(buf.as_mut_ptr())), &mut n) }.is_ok();
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        !found || String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase().contains("openwith.exe")
+    }
+
+    /// Makes `exe` the app for the type `ext` (".xyz"), for this user: HKCU\Software\Classes\.xyz -> WinRust.xyz, whose open
+    /// command runs the exe. Only for types with no app: a type someone chose an app for has a UserChoice key, which Windows
+    /// guards with a hash and which wins over this.
+    fn set_default(ext: &str, exe: &str) {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+        let set = |key: &str, val: &str| {
+            let (k, v): (Vec<u16>, Vec<u16>) = (key.encode_utf16().chain([0]).collect(), val.encode_utf16().chain([0]).collect());
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), std::ptr::null(), REG_SZ, v.as_ptr() as _, (v.len() * 2) as u32) };
+        };
+        let prog = format!("WinRust{ext}");
+        set(&format!(r"Software\Classes\{prog}\shell\open\command"), &format!("\"{exe}\" \"%1\""));
+        set(&format!(r"Software\Classes\{ext}"), &prog);
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+
     /// "Open with": every app registered for the file's type, then "Browse..." for any program. The chosen app opens the
-    /// file through its own association (IAssocHandler::Invoke), like Explorer's list does.
-    fn open_with(hwnd: HWND, path: &std::path::Path, pt: POINT) -> Result<()> {
+    /// file through its own association (IAssocHandler::Invoke), like Explorer's list does. For a type with no app
+    /// (`always`) an "Always open with" submenu also makes the chosen app its default.
+    fn open_with(hwnd: HWND, path: &std::path::Path, pt: POINT, always: bool) -> Result<()> {
         unsafe {
             let ws = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-            let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".into());
+            let ext = ext_of(path);
             let mut apps: Vec<(String, IAssocHandler)> = vec![];
             if let Ok(en) = SHAssocEnumHandlers(PCWSTR(ws(&ext).as_ptr()), ASSOC_FILTER_NONE) {
                 loop {
@@ -1479,11 +1509,32 @@ mod sh {
             }
             if !apps.is_empty() { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); }
             const BROWSE: usize = 0x7000;
+            const ALWAYS: usize = 0x100; // + app index; ALWAYS + BROWSE: browse, then make it the default
             let browse: Vec<u16> = crate::t!("Выбрать программу...", "Browse for an app...", ja: "アプリを参照...", pt: "Procurar outro aplicativo...", zh: "浏览其他应用...").encode_utf16().chain([0]).collect();
             let _ = AppendMenuW(menu, MF_STRING, BROWSE, PCWSTR(browse.as_ptr()));
+            // the exe behind each app (store apps have none we can put in a command: they are left out of "Always")
+            let exes: Vec<Option<String>> = apps.iter().map(|(_, hd)| {
+                let n = hd.GetName().ok()?;
+                let s = n.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(n.0 as *const c_void));
+                (s.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(&s).is_file() && !s.to_ascii_lowercase().contains(r"\windowsapps\")).then_some(s)
+            }).collect();
+            if always {
+                let sub = CreatePopupMenu()?;
+                for (i, (name, _)) in apps.iter().enumerate().filter(|(i, _)| exes[*i].is_some()) {
+                    let _ = AppendMenuW(sub, MF_STRING, ALWAYS + i + 1, PCWSTR(ws(name).as_ptr()));
+                }
+                if exes.iter().any(Option::is_some) { let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null()); }
+                let _ = AppendMenuW(sub, MF_STRING, ALWAYS + BROWSE, PCWSTR(browse.as_ptr()));
+                let label = ws(crate::t!("Всегда открывать с помощью", "Always open with", ja: "常にこのアプリで開く", pt: "Sempre abrir com", zh: "始终使用此应用打开"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
+            }
             let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0 as usize;
-            DestroyMenu(menu)?;
+            DestroyMenu(menu)?; // the submenu goes with it
+            let (id, make_default) = if id > ALWAYS { (id - ALWAYS, true) } else { (id, false) };
             if (1..=apps.len()).contains(&id) {
+                if let Some(exe) = exes[id - 1].as_ref().filter(|_| make_default) { set_default(&ext, exe); }
                 let data: IDataObject = ui(hwnd, std::slice::from_ref(&path.to_path_buf()))?;
                 apps[id - 1].1.Invoke(&data)?;
             } else if id == BROWSE {
@@ -1495,11 +1546,23 @@ mod sh {
                     let exe = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
                     let exe_s = exe.to_string().unwrap_or_default();
                     CoTaskMemFree(Some(exe.0 as *const c_void));
+                    if make_default { set_default(&ext, &exe_s); }
                     let _ = std::process::Command::new(exe_s).arg(path).spawn();
                 }
             }
             Ok(())
         }
+    }
+
+    /// Opening a file whose type has no app: Windows 11 starts OpenWith.exe, whose chooser never shows without Explorer as
+    /// the shell (only a minimized stub in the top-left corner). Our "Open with" menu at the cursor instead. False when the
+    /// type has an app, so the caller opens it as usual.
+    pub fn open_unassociated(h: *mut c_void, path: &std::path::Path) -> bool {
+        if !no_app(path) { return false; }
+        let mut pt = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut pt); }
+        let _ = open_with(HWND(h), path, pt, true);
+        true
     }
 
     pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)]) -> Result<Option<u32>> {
@@ -1529,7 +1592,7 @@ mod sh {
             // shows a window here, so the apps that can open the file are offered in our own menu instead
             if id > 0 && paths.len() == 1 && verb_of(&cm, (id - 1) as usize).is_some_and(|v| v.eq_ignore_ascii_case("openas")) {
                 DestroyMenu(menu)?;
-                open_with(hwnd, &paths[0], pt)?;
+                open_with(hwnd, &paths[0], pt, no_app(&paths[0]))?;
                 return Ok(None);
             }
             if id > 0 {
