@@ -872,9 +872,13 @@ unsafe fn set_work_area(mut want: RECT) {
     let mut cur: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut cur as *mut _ as *mut _, 0);
     if (cur.left, cur.top, cur.right, cur.bottom) != (want.left, want.top, want.right, want.bottom) {
-        // SPIF_SENDCHANGE waits for every top-level window (took ~3 s, #94): set quietly and post the notice instead
+        // SPIF_SENDCHANGE waits for every top-level window (took ~3 s, #94): set quietly and send the notice from another
+        // thread. Posting it never arrived: WM_SETTINGCHANGE carries a pointer, so PostMessage refuses it (error 1159), and
+        // the desktop's icons stayed under the menu bar.
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut want as *mut _ as *mut _, 0);
-        PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
+        std::thread::spawn(|| unsafe {
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0, SMTO_ABORTIFHUNG, 1000, null_mut());
+        });
         EnumWindows(Some(fit_maximized), &want as *const RECT as isize);
     }
 }
