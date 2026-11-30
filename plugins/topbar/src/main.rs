@@ -749,8 +749,9 @@ unsafe fn place(hwnd: HWND) {
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
     ab.hWnd = hwnd;
-    // the reserved strip: the bar itself plus the dock's gap under it. Like macOS, maximized windows stop above the dock
-    let strip = if i18n::style::autohide() { 0 } else { bar_h() + dock_gap() };
+    // the reserved strip: the bar itself plus the dock's gap under it and the same gap over it. Like macOS, maximized
+    // windows stop a little above the dock
+    let strip = if i18n::style::autohide() { 0 } else { bar_h() + 2 * dock_gap() };
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
