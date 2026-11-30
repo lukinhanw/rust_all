@@ -126,8 +126,13 @@ pub(crate) unsafe fn bar_page() {
     });
 }
 
-/// Bar transparency from the colours page (the window is layered; 100 % = opaque).
+/// Bar transparency from the colours page (the window is layered; 100 % = opaque). The dock paints its own per-pixel
+/// alpha instead (see crate::glass): it only needs a repaint.
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+    if crate::glass(hwnd) {
+        InvalidateRect(hwnd, null(), 0);
+        return;
+    }
     SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
 }
 

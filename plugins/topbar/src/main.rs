@@ -749,9 +749,8 @@ unsafe fn place(hwnd: HWND) {
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
     ab.hWnd = hwnd;
-    // the reserved strip: the bar itself plus the dock's gap under it
-    // the dock reserves nothing: maximized windows take the whole screen and the dock slides away over them
-    let strip = if dock() || i18n::style::autohide() { 0 } else { bar_h() };
+    // the reserved strip: the bar itself plus the dock's gap under it. Like macOS, maximized windows stop above the dock
+    let strip = if i18n::style::autohide() { 0 } else { bar_h() + dock_gap() };
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
@@ -780,14 +779,62 @@ unsafe fn place(hwnd: HWND) {
         set_work_area(if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } });
     }
     let (x, w) = bar_x_w();
-    // the dock is a pill; the other styles a plain strip
-    SetWindowRgn(hwnd, if dock() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    // a plain strip; the dock gets Windows 11's rounded corners instead of a region (see glass)
+    SetWindowRgn(hwnd, null_mut(), 1);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE);
     } else {
         SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE);
     }
     InvalidateRect(hwnd, null(), 0);
+}
+
+thread_local! {
+    static GLASS: Cell<bool> = const { Cell::new(false) }; // the bar is in glass mode (UpdateLayeredWindow + blur behind)
+}
+
+/// The dock is frosted glass, like macOS's: the desktop shows through blurred (DWM blur behind, the undocumented accent
+/// policy) and paint() hands DWM per-pixel alpha (UpdateLayeredWindow): see-through panel, solid icons and text. The other
+/// styles keep the plain layered window with one alpha for all. A window that used one way must drop and take
+/// WS_EX_LAYERED again before the other works. Returns whether the bar is glass now.
+pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
+    let on = dock();
+    if GLASS.replace(on) != on {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
+        #[repr(C)]
+        struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
+        #[repr(C)]
+        struct Data { attr: i32, data: *mut Accent, size: usize }
+        let f = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), c"SetWindowCompositionAttribute".as_ptr() as *const u8);
+        if let Some(f) = f {
+            let set: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(f);
+            let mut a = Accent { state: if on { 3 } else { 0 }, flags: 0, color: 0, anim: 0 }; // 3 = ACCENT_ENABLE_BLURBEHIND
+            set(hwnd, &mut Data { attr: 19, data: &mut a, size: size_of::<Accent>() }); // 19 = WCA_ACCENT_POLICY
+        }
+        // the blur ignores the window region (it filled the whole rectangle behind the pill: a square shadow); Windows 11's
+        // own rounded corners do clip it. Without the 1 px window border DWM would draw around them
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+        let (corner, border): (i32, u32) = if on { (2, 0xFFFF_FFFE) } else { (0, 0xFFFF_FFFF) }; // DWMWCP_ROUND, DWMWA_COLOR_NONE / defaults
+        DwmSetWindowAttribute(hwnd, 33, &corner as *const _ as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
+        DwmSetWindowAttribute(hwnd, 34, &border as *const _ as _, 4); // DWMWA_BORDER_COLOR
+    }
+    on
+}
+
+/// Glass alpha for the bar picture `px` drawn over its plain background `bg` (both BGRA, same size): the untouched
+/// background lets `glass` through, whatever was drawn on it gets more solid the more it differs (icons and text solid,
+/// anti-aliased edges and hover tints in between), then premultiplied for UpdateLayeredWindow.
+fn glass_alpha(px: &mut [u8], bg: &[u8], glass: u8) {
+    for (p, b) in px.chunks_exact_mut(4).zip(bg.chunks_exact(4)) {
+        let d = (0..3).map(|i| p[i].abs_diff(b[i])).max().unwrap_or(0) as u32;
+        let a = glass as u32 + (255 - glass as u32) * d.min(48) / 48;
+        for c in &mut p[..3] {
+            *c = (*c as u32 * a / 255) as u8;
+        }
+        p[3] = a as u8;
+    }
 }
 
 /// How far from its screen edge the bar may sit after ABM_QUERYPOS (room left for other appbars). Explorer sometimes answers
@@ -2064,7 +2111,16 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
+    // glass (the dock): drawn into 32-bit pixels that get their alpha afterwards, see glass_alpha
+    let glassy = GLASS.get();
+    let dib = |w: i32, h: i32| {
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
+        let mut bits = null_mut();
+        let b = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        (b, bits as *mut u8)
+    };
+    let (dc, (bmp, bits)) = (CreateCompatibleDC(wdc), if glassy { dib(cr.right, h) } else { (CreateCompatibleBitmap(wdc, cr.right, h), null_mut()) });
     let old = SelectObject(dc, bmp);
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
@@ -2216,7 +2272,26 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+    if glassy && !bits.is_null() && cr.right > 0 && h > 0 {
+        // what was drawn, against the plain background: the background turns to glass
+        let (bgb, bgbits) = dib(cr.right, h);
+        let bdc = CreateCompatibleDC(wdc);
+        let bold = SelectObject(bdc, bgb);
+        BitBlt(bdc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        GdiFlush();
+        let n = (cr.right * h * 4) as usize;
+        if !bgbits.is_null() {
+            glass_alpha(std::slice::from_raw_parts_mut(bits, n), std::slice::from_raw_parts(bgbits, n), (140 * i18n::style::bar_opacity() as u32 / 100) as u8);
+        }
+        SelectObject(bdc, bold);
+        DeleteObject(bgb);
+        DeleteDC(bdc);
+        let (size, src) = (SIZE { cx: cr.right, cy: h }, POINT { x: 0, y: 0 });
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
+    } else {
+        BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+    }
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -3343,6 +3418,17 @@ mod tests {
         let mut v = vec![h(9), h(1), h(2), h(3), h(8)]; // z-order: 9 is always on top, 8 never activated
         super::mru_sort(&mut v, &[h(9), h(1), h(3), h(2)]); // activated 9, 1, 3, then 2 last
         assert_eq!(v, vec![h(2), h(3), h(1), h(9), h(8)]);
+    }
+
+    #[test]
+    fn dock_glass_keeps_the_background_see_through_and_drawings_solid() {
+        let bg = [10u8, 20, 30, 0, 10, 20, 30, 0, 10, 20, 30, 0];
+        let mut px = [10u8, 20, 30, 0, 250, 250, 250, 0, 22, 32, 42, 0]; // background, an icon pixel, a faint edge
+        super::glass_alpha(&mut px, &bg, 140);
+        assert_eq!(px[3], 140); // the glass
+        assert_eq!(&px[..3], &[5, 10, 16]); // premultiplied
+        assert_eq!(px[7], 255); // solid
+        assert!(px[11] > 140 && px[11] < 255); // in between
     }
 
     #[test]
