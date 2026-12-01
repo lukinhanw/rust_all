@@ -783,7 +783,7 @@ unsafe fn place(hwnd: HWND) {
         set_work_area(if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: if dock() && !i18n::style::autohide() { menubar::height() } else { 0 }, right: cx, bottom: ab.rc.top } });
     }
     let (x, w) = bar_x_w();
-    // a plain strip; the dock gets Windows 11's rounded corners instead of a region (see glass)
+    // a plain strip; the dock rounds its corners in its own pixels (see round_corners)
     SetWindowRgn(hwnd, null_mut(), 1);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE);
@@ -809,11 +809,11 @@ unsafe fn fit_dock(hwnd: HWND) {
 }
 
 thread_local! {
-    static GLASS: Cell<bool> = const { Cell::new(false) }; // the bar is in glass mode (UpdateLayeredWindow + blur behind)
+    static GLASS: Cell<bool> = const { Cell::new(false) }; // the bar is in glass mode (UpdateLayeredWindow, per-pixel alpha)
 }
 
-/// The dock is frosted glass, like macOS's: the desktop shows through blurred (DWM blur behind, the undocumented accent
-/// policy) and paint() hands DWM per-pixel alpha (UpdateLayeredWindow): see-through panel, solid icons and text. The other
+/// The dock is glass, like macOS's: paint() hands DWM per-pixel alpha (UpdateLayeredWindow): a faint see-through panel
+/// with rounded corners, solid icons and text. No blur: DWM's blur behind has one fixed strength, too strong. The other
 /// styles keep the plain layered window with one alpha for all. A window that used one way must drop and take
 /// WS_EX_LAYERED again before the other works. Returns whether the bar is glass now.
 pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
@@ -822,29 +822,29 @@ pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
-        blur_behind(hwnd, on, true);
     }
     on
 }
 
-/// DWM blurs what is behind `hwnd` (the undocumented accent policy), or stops. The blur ignores the window region (it
-/// filled the whole rectangle behind the pill: a square shadow); with `round`, Windows 11's own rounded corners clip it,
-/// without the 1 px window border DWM would draw around them.
-pub(crate) unsafe fn blur_behind(hwnd: HWND, on: bool, round: bool) {
-    #[repr(C)]
-    struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
-    #[repr(C)]
-    struct Data { attr: i32, data: *mut Accent, size: usize }
-    let f = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), c"SetWindowCompositionAttribute".as_ptr() as *const u8);
-    if let Some(f) = f {
-        let set: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(f);
-        let mut a = Accent { state: if on { 3 } else { 0 }, flags: 0, color: 0, anim: 0 }; // 3 = ACCENT_ENABLE_BLURBEHIND
-        set(hwnd, &mut Data { attr: 19, data: &mut a, size: size_of::<Accent>() }); // 19 = WCA_ACCENT_POLICY
+/// How much of the panel colour the glass keeps (0-255, before the bar opacity setting): both faint, the menu bar a little
+/// more (over the top of the wallpaper it all but vanished); icons and text stay solid.
+const GLASS_DOCK: u32 = 70;
+const GLASS_MENU: u32 = 80;
+
+/// Clears the corners of a premultiplied BGRA picture `w` x `h` outside a radius `r`, anti-aliased (the dock's shape: a
+/// window region would leave jagged edges).
+fn round_corners(px: &mut [u8], w: i32, h: i32, r: i32) {
+    let r = r.min(w / 2).min(h / 2) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5); // pixel centres
+            let (dx, dy) = (fx - fx.clamp(r, w as f32 - r), fy - fy.clamp(r, h as f32 - r));
+            if dx == 0.0 && dy == 0.0 { continue; }
+            let cov = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            let i = ((y * w + x) * 4) as usize;
+            for c in &mut px[i..i + 4] { *c = (*c as f32 * cov) as u8; }
+        }
     }
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    let (corner, border): (i32, u32) = if on && round { (2, 0xFFFF_FFFE) } else { (0, 0xFFFF_FFFF) }; // DWMWCP_ROUND, DWMWA_COLOR_NONE / defaults
-    DwmSetWindowAttribute(hwnd, 33, &corner as *const _ as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
-    DwmSetWindowAttribute(hwnd, 34, &border as *const _ as _, 4); // DWMWA_BORDER_COLOR
 }
 
 /// Glass alpha for the bar picture `px` drawn over its plain background `bg` (both BGRA, same size): the untouched
@@ -2361,7 +2361,8 @@ unsafe fn paint(hwnd: HWND) {
         GdiFlush();
         let n = (cr.right * h * 4) as usize;
         if !bgbits.is_null() {
-            glass_alpha(std::slice::from_raw_parts_mut(bits, n), std::slice::from_raw_parts(bgbits, n), (140 * i18n::style::bar_opacity() as u32 / 100) as u8);
+            glass_alpha(std::slice::from_raw_parts_mut(bits, n), std::slice::from_raw_parts(bgbits, n), (GLASS_DOCK * i18n::style::bar_opacity() as u32 / 100) as u8);
+            round_corners(std::slice::from_raw_parts_mut(bits, n), cr.right, h, sc(12));
         }
         SelectObject(bdc, bold);
         DeleteObject(bgb);
@@ -3527,6 +3528,17 @@ mod tests {
         assert_eq!(&px[..3], &[5, 10, 16]); // premultiplied
         assert_eq!(px[7], 255); // solid
         assert!(px[11] > 140 && px[11] < 255); // in between
+    }
+
+    #[test]
+    fn dock_corners_are_cleared_and_the_middle_kept() {
+        let mut px = vec![200u8; 20 * 10 * 4];
+        super::round_corners(&mut px, 20, 10, 4);
+        assert_eq!(&px[..4], &[0, 0, 0, 0]); // top-left corner pixel: outside
+        let mid = ((5 * 20 + 10) * 4) as usize;
+        assert_eq!(&px[mid..mid + 4], &[200, 200, 200, 200]);
+        let edge = ((5 * 20) * 4) as usize; // left edge, middle row: inside the straight side
+        assert_eq!(px[edge + 3], 200);
     }
 
     #[test]

@@ -52,7 +52,6 @@ pub unsafe fn create(hi: HINSTANCE) {
     let class = wide("topbar_menubar");
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
     let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, 0, 0, width(), height(), null_mut(), null_mut(), hi, null());
-    blur_behind(h, true, false);
     MB.set(h);
 }
 
@@ -235,7 +234,7 @@ unsafe fn paint(hwnd: HWND) {
     GdiFlush();
     let n = (w * h * 4) as usize;
     let plain: Vec<u8> = [(bg >> 16 & 255) as u8, (bg >> 8 & 255) as u8, (bg & 255) as u8, 0].repeat((w * h) as usize);
-    glass_alpha(std::slice::from_raw_parts_mut(bits as *mut u8, n), &plain, (140 * i18n::style::bar_opacity() as u32 / 100) as u8);
+    glass_alpha(std::slice::from_raw_parts_mut(bits as *mut u8, n), &plain, (GLASS_MENU * i18n::style::bar_opacity() as u32 / 100) as u8);
     let (size, src) = (SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
