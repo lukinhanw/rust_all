@@ -110,6 +110,7 @@ pub(crate) unsafe fn bar_page() {
         fly::MItem::new(t!("Кнопки слева, как в Windows 10", "Buttons on the left, like Windows 10", ja: "ボタンを左に配置 (Windows 10 風)", pt: "Botões à esquerda, como no Windows 10", zh: "按钮靠左，如同 Windows 10")).on(st::align_left()),
         fly::MItem::new(t!("Alt+Tab: только этот монитор", "Alt+Tab: this monitor only", ja: "Alt+Tab: このモニターのみ", pt: "Alt+Tab: somente este monitor", zh: "Alt+Tab：仅限此显示器")).on(st::alttab_per_monitor()),
         fly::MItem::new(t!("Окна прилипают к краям и друг к другу", "Windows stick to edges and each other", ja: "ウィンドウを端やほかのウィンドウに吸着", pt: "Janelas grudam nas bordas e umas nas outras", zh: "窗口吸附到屏幕边缘和其他窗口")).on(crate::stick()),
+        fly::MItem::new(t!("Развёрнутые окна со скруглёнными углами", "Maximized windows with round corners", ja: "最大化したウィンドウも角を丸く", pt: "Janelas maximizadas com cantos redondos", zh: "最大化窗口保留圆角")).on(crate::roundmax::on()),
     ];
     gear_page("\u{E8A1}", t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), t!("Где она, какого размера и как себя ведёт", "Where it sits, its size and behavior", ja: "配置場所、サイズ、動作", pt: "Onde fica, seu tamanho e comportamento", zh: "其位置、大小和行为"), items, move |i| {
         match i {
@@ -119,9 +120,10 @@ pub(crate) unsafe fn bar_page() {
             11 => st::set_align_left(!st::align_left()),
             12 => st::set_alttab_per_monitor(!st::alttab_per_monitor()),
             13 => crate::set_stick(!crate::stick()),
+            14 => crate::roundmax::set_on(!crate::roundmax::on()),
             _ => return style_menu(),
         }
-        relook(i != 12 && i != 13);
+        relook(i != 12 && i != 13 && i != 14);
         bar_page();
     });
 }

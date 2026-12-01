@@ -31,6 +31,7 @@ mod lang;
 mod settings;
 mod thumbs;
 mod menubar; // the dock style's menu bar at the top of the screen
+mod roundmax; // maximized windows keep their round corners
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -1858,7 +1859,7 @@ unsafe fn dock_covered() -> bool {
     }
     let fg = GetForegroundWindow();
     // a maximized window never hides the dock (it could stay gone until the window was restored)
-    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
+    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || roundmax::zoomed(fg) || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
         return false;
     }
     let mut r: RECT = zeroed();
@@ -3335,6 +3336,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP if wp == 2 => clip_notice(hwnd),
         SNIP => clip::start(),
         CLIPHIST => cliphist::show(),
+        roundmax::ROUND_MAX => roundmax::later(wp as HWND),
         VOLKEY => {
             menubar::set_from_top(dock()); // the speaker is on the menu bar in the dock style
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
@@ -3558,6 +3560,8 @@ fn main() {
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
+        roundmax::start(); // a window being maximized turns into a full-size one with round corners
+        roundmax::all_now();
         // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
         // LOCATIONCHANGE: it fires for every caret and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
         for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
