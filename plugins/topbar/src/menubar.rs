@@ -234,7 +234,8 @@ unsafe fn paint(hwnd: HWND) {
     GdiFlush();
     let n = (w * h * 4) as usize;
     let plain: Vec<u8> = [(bg >> 16 & 255) as u8, (bg >> 8 & 255) as u8, (bg & 255) as u8, 0].repeat((w * h) as usize);
-    glass_alpha(std::slice::from_raw_parts_mut(bits as *mut u8, n), &plain, (GLASS_MENU * i18n::style::bar_opacity() as u32 / 100) as u8);
+    let glass = (GLASS_MENU * i18n::style::bar_opacity() as u32 / 100) as u8;
+    glass_alpha(std::slice::from_raw_parts_mut(bits as *mut u8, n), &plain, readable_glass(bg, pal().text, glass));
     let (size, src) = (SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
@@ -327,4 +328,152 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+// ---------- glass that stays readable ----------
+
+/// sRGB channel (0..1) to linear light, for relative luminance.
+fn lin(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Relative luminance of an sRGB colour (channels 0..1).
+pub(crate) fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+/// COLORREF to sRGB channels 0..1.
+fn rgbf(c: u32) -> [f32; 3] {
+    [(c & 255) as f32 / 255.0, (c >> 8 & 255) as f32 / 255.0, (c >> 16 & 255) as f32 / 255.0]
+}
+
+/// WCAG contrast ratio of two luminances (1 to 21).
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The glass alpha (0..255) for the menu bar: the style's own (`base`) where the wallpaper behind is dark enough, more
+/// opaque where it is not, until the text reaches a 5.5:1 contrast (WCAG's 4.5 with some room, the picture is not flat)
+/// with the lightest part that shows through (macOS darkens / lightens its menu bar the same way). The faint glass over a
+/// light wallpaper left white text barely readable.
+fn glass_for(bg: u32, text: u32, base: u8, wall: Option<[f32; 3]>) -> u8 {
+    let Some(wall) = wall else { return base };
+    let (bg, lt) = (rgbf(bg), luminance(rgbf(text)));
+    let mut a = base as f32 / 255.0;
+    while a < 0.9 {
+        let mixed = [0, 1, 2].map(|i| a * bg[i] + (1.0 - a) * wall[i]);
+        if contrast(luminance(mixed), lt) >= 5.5 {
+            break;
+        }
+        a += 0.02;
+    }
+    (a.min(0.9) * 255.0).round().max(base as f32) as u8
+}
+
+unsafe fn readable_glass(bg: u32, text: u32, base: u8) -> u8 {
+    glass_for(bg, text, base, wall_top())
+}
+
+thread_local! {
+    // per strip (0 the top, under the menu bar; 1 the bottom, behind the dock): (last check, wallpaper file time, colours)
+    static WALL: RefCell<[(Option<std::time::Instant>, Option<std::time::SystemTime>, Option<Strip>); 2]> = const { RefCell::new([(None, None, None); 2]) };
+}
+
+/// The colours (sRGB 0..1) of a strip of the wallpaper: its average and its lightest column.
+#[derive(Clone, Copy)]
+pub(crate) struct Strip {
+    pub avg: [f32; 3],
+    pub light: [f32; 3],
+}
+
+/// The lightest colour of the wallpaper where the menu bar covers it.
+unsafe fn wall_top() -> Option<[f32; 3]> {
+    wall_strip(false, height()).map(|s| s.light)
+}
+
+/// A strip `px` high of what the desktop shows on the primary monitor ("fill" of %LOCALAPPDATA%\rs-shell\wallpaper.bmp):
+/// the top one (under the menu bar) or the `bottom` one (behind the dock). Measured again when the file changes (looked
+/// at every few seconds at most); None without a wallpaper file.
+pub(crate) unsafe fn wall_strip(bottom: bool, px: i32) -> Option<Strip> {
+    let k = bottom as usize;
+    let (at, seen, col) = WALL.with_borrow(|w| w[k]);
+    if at.is_some_and(|t| t.elapsed().as_secs() < 3) {
+        return col;
+    }
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"rs-shell\wallpaper.bmp");
+    let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let col = if time.is_some() && time == seen && at.is_some() { col } else { time.and_then(|_| measure(&path, bottom, px)) };
+    WALL.with_borrow_mut(|w| w[k] = (Some(std::time::Instant::now()), time, col));
+    col
+}
+
+unsafe fn measure(path: &std::path::Path, bottom: bool, px_high: i32) -> Option<Strip> {
+    let src = LoadImageW(null_mut(), wide(&path.to_string_lossy()).as_ptr(), IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION) as HBITMAP;
+    if src.is_null() {
+        return None;
+    }
+    let mut bm: BITMAP = zeroed();
+    GetObjectW(src, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
+    let (bw, bh, mw, mh) = (bm.bmWidth, bm.bmHeight, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let mut out = None;
+    if bw > 0 && bh > 0 && mw > 0 && mh > 0 {
+        // the part "fill" shows on the monitor (centred, cropped to its aspect), and its strip at the top or bottom
+        let (sw, sh) = if bw as i64 * mh as i64 > bh as i64 * mw as i64 { (bh * mw / mh, bh) } else { (bw, bw * mh / mw) };
+        let (sx, sy) = ((bw - sw) / 2, (bh - sh) / 2);
+        let strip = (sh * px_high / mh).max(1);
+        let sy = if bottom { sy + sh - strip } else { sy };
+        let (dw, dh) = (64, 4);
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: dw, biHeight: -dh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
+        let mut bits = null_mut();
+        let dst = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !dst.is_null() && !bits.is_null() {
+            let (sdc, ddc) = (CreateCompatibleDC(null_mut()), CreateCompatibleDC(null_mut()));
+            let (o1, o2) = (SelectObject(sdc, src), SelectObject(ddc, dst));
+            SetStretchBltMode(ddc, HALFTONE);
+            StretchBlt(ddc, 0, 0, dw, dh, sdc, sx, sy, sw, strip, SRCCOPY);
+            GdiFlush();
+            // per column (the strip's height averaged); the brightest one: text over the lightest part must read too
+            let px = std::slice::from_raw_parts(bits as *const u8, (dw * dh * 4) as usize);
+            let col = |x: usize| {
+                let mut s = [0f32; 3];
+                for y in 0..dh as usize {
+                    let p = &px[(y * dw as usize + x) * 4..][..4];
+                    s[0] += p[2] as f32;
+                    s[1] += p[1] as f32;
+                    s[2] += p[0] as f32;
+                }
+                s.map(|v| v / (dh as f32 * 255.0))
+            };
+            let cols: Vec<[f32; 3]> = (0..dw as usize).map(col).collect();
+            let avg = [0, 1, 2].map(|i| cols.iter().map(|c| c[i]).sum::<f32>() / cols.len() as f32);
+            let light = cols.iter().copied().max_by(|a, b| luminance(*a).total_cmp(&luminance(*b))).unwrap_or(avg);
+            out = Some(Strip { avg, light });
+            SelectObject(sdc, o1);
+            SelectObject(ddc, o2);
+            DeleteDC(sdc);
+            DeleteDC(ddc);
+        }
+        if !dst.is_null() {
+            DeleteObject(dst);
+        }
+    }
+    DeleteObject(src);
+    out
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::glass_for;
+    use winrust_common::style::rgb;
+
+    #[test]
+    fn dark_glass_thickens_over_a_light_wallpaper_only() {
+        let (bg, text) = (rgb(17, 18, 25), rgb(240, 241, 246)); // the dock style
+        assert_eq!(glass_for(bg, text, 80, None), 80);
+        assert_eq!(glass_for(bg, text, 80, Some([0.05, 0.05, 0.08])), 80); // dark wallpaper: as designed
+        let light = glass_for(bg, text, 80, Some([0.70, 0.82, 0.92])); // the light blue sky behind it on this PC
+        assert!(light > 120, "{light}");
+        assert!(light <= 230);
+    }
 }

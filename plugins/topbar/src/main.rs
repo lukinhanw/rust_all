@@ -831,6 +831,59 @@ pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
 const GLASS_DOCK: u32 = 70;
 const GLASS_MENU: u32 = 80;
 
+thread_local! {
+    static DOCK_LIGHT: Cell<bool> = const { Cell::new(false) }; // the dock's glass is the light one (a light wallpaper behind)
+}
+
+/// The dock's glass: its tint and how much of it covers the wallpaper (0..1). Over a light wallpaper a light frosted glass
+/// (the style's dark ink at a quarter strength turned it a muddy grey); over a dark one the style's own panel colour.
+unsafe fn dock_glass() -> (u32, f32) {
+    let op = i18n::style::bar_opacity() as f32 / 100.0;
+    let light = menubar::wall_strip(true, bar_h() + sc(16)).is_some_and(|s| menubar::luminance(s.avg) > 0.35);
+    DOCK_LIGHT.set(light);
+    if light { (rgb(246, 246, 249), 0.6 * op) } else { (pal().bg, GLASS_DOCK as f32 / 255.0 * op) }
+}
+
+/// The dock picture drawn over black (`blk`) and over white (`px`, replaced): a pixel's coverage is how much the white
+/// shows through, its colour what was drawn over the black. Whatever is uncovered becomes glass, `tint` at strength `g`.
+/// Premultiplied BGRA for UpdateLayeredWindow.
+fn compose(px: &mut [u8], blk: &[u8], tint: u32, g: f32) {
+    let t = [(tint >> 16 & 255) as f32, (tint >> 8 & 255) as f32, (tint & 255) as f32]; // B, G, R
+    for (p, b) in px.chunks_exact_mut(4).zip(blk.chunks_exact(4)) {
+        let open = ((0..3).map(|i| p[i] as f32 - b[i] as f32).sum::<f32>() / (3.0 * 255.0)).clamp(0.0, 1.0);
+        for i in 0..3 {
+            p[i] = (b[i] as f32 + open * g * t[i]).round().min(255.0) as u8;
+        }
+        p[3] = (((1.0 - open) + open * g) * 255.0).round().min(255.0) as u8;
+    }
+}
+
+/// A hairline `width` px wide just inside the rounded edge (radius `r`) of a premultiplied picture, `c` at strength `k`:
+/// the glass gets a defined edge instead of fading into the wallpaper. Before round_corners.
+fn rim(px: &mut [u8], w: i32, h: i32, r: i32, width: f32, c: u32, k: f32) {
+    let r = r.min(w / 2).min(h / 2) as f32;
+    let col = [(c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32];
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (dx, dy) = (fx - fx.clamp(r, w as f32 - r), fy - fy.clamp(r, h as f32 - r));
+            let inside = if dx == 0.0 && dy == 0.0 { fx.min(fy).min(w as f32 - fx).min(h as f32 - fy) } else { r - (dx * dx + dy * dy).sqrt() };
+            if inside < -0.5 {
+                continue;
+            }
+            let cov = (width - inside + 0.5).clamp(0.0, 1.0) * k;
+            if cov <= 0.0 {
+                continue;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            for j in 0..3 {
+                px[i + j] = (px[i + j] as f32 * (1.0 - cov) + col[j] * cov).round() as u8;
+            }
+            px[i + 3] = (px[i + 3] as f32 * (1.0 - cov) + 255.0 * cov).round() as u8;
+        }
+    }
+}
+
 /// Clears the corners of a premultiplied BGRA picture `w` x `h` outside a radius `r`, anti-aliased (the dock's shape: a
 /// window region would leave jagged edges).
 fn round_corners(px: &mut [u8], w: i32, h: i32, r: i32) {
@@ -1823,7 +1876,13 @@ unsafe fn force_fg(hw: HWND) {
 /// Fills `r` (right / bottom exclusive) in colour `c`; `rad` > 0 rounds the corners (rad = corner diameter), anti-aliased
 /// through GDI+. Plain GDI for square boxes and when GDI+ is not available.
 unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
+    fill_a(dc, r, c, rad, 255);
+}
+
+/// `fill` with `a` (0-255) opacity: blended over what is there (the dock's translucent highlights).
+unsafe fn fill_a(dc: HDC, r: RECT, c: u32, rad: i32, a: u8) {
     let rad = if style().square() { 0 } else { rad };
+    let rad = if a < 255 { rad.max(2) } else { rad }; // GDI cannot blend: the GDI+ path draws it
     let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
     if w <= 0.0 || h <= 0.0 {
         return;
@@ -1853,7 +1912,7 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
     GdipClosePathFigure(path);
     let mut br: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), &mut br); // COLORREF -> ARGB
+    GdipCreateSolidFill((a as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), &mut br); // COLORREF -> ARGB
     GdipFillPath(g, br as *mut GpBrush, path);
     GdipDeleteBrush(br as *mut GpBrush);
     GdipDeletePath(path);
@@ -2256,12 +2315,12 @@ unsafe fn paint(hwnd: HWND) {
     };
     let (dc, (bmp, bits)) = (CreateCompatibleDC(wdc), if glassy { dib(cr.right, h) } else { (CreateCompatibleBitmap(wdc, cr.right, h), null_mut()) });
     let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
-
+    let (tint, strength) = if glassy { dock_glass() } else { (0, 0.0) };
+    // everything on the bar; run once over the bar's background, or twice for the dock's glass (see below)
+    let content = |dc: HDC| {
     'horiz: {
 
     if vert() {
@@ -2304,10 +2363,19 @@ unsafe fn paint(hwnd: HWND) {
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
+            if dock() {
+                // a lit, translucent highlight like macOS's (stronger on the light glass), not a solid block
+                let (hov, on) = if DOCK_LIGHT.get() { (0.42, 0.68) } else { (0.10, 0.17) };
+                let k = (hov * th).max(on * ta) + 0.15 * tp;
+                if k > 0.005 {
+                    fill_a(dc, r, rgb(255, 255, 255), sc(10), (k.min(1.0) * 255.0) as u8);
+                }
+            } else if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
-            if att {
+            if att && dock() {
+                fill_a(dc, r, pal().accent, sc(10), 70); // asking for attention: a light accent tint on the glass, not a block
+            } else if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
@@ -2332,7 +2400,19 @@ unsafe fn paint(hwnd: HWND) {
             if !ic.is_null() {
                 DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
-            if !b.wins.is_empty() {
+            if !b.wins.is_empty() && dock() {
+                // a small dot under a running app, a short accent dash under the one in front (or asking for attention)
+                let (cx, py) = (x + l.bw / 2, bot - sc(4));
+                if act || att {
+                    let pw = sc(6) + (sc(8) as f32 * ta) as i32;
+                    fill(dc, RECT { left: cx - pw / 2, top: py, right: cx - pw / 2 + pw, bottom: py + sc(3) }, pal().accent, sc(3));
+                } else {
+                    let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                    let d = sc(4);
+                    let c = if DOCK_LIGHT.get() { rgb(58, 58, 64) } else { rgb(236, 236, 242) };
+                    fill_a(dc, RECT { left: cx - d / 2, top: py - sc(1), right: cx - d / 2 + d, bottom: py - sc(1) + d }, c, d, if min { 120 } else { 220 });
+                }
+            } else if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
                 let py = bot - sc(4);
@@ -2351,26 +2431,31 @@ unsafe fn paint(hwnd: HWND) {
     }
     paint_right(dc, &l, top, bot, mid, [f_txt, f_small, f_glyph, f_bold], hot, None);
     }
+    };
 
     if glassy && !bits.is_null() && cr.right > 0 && h > 0 {
-        // what was drawn, against the plain background: the background turns to glass
-        let (bgb, bgbits) = dib(cr.right, h);
-        let bdc = CreateCompatibleDC(wdc);
-        let bold = SelectObject(bdc, bgb);
-        BitBlt(bdc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
-        GdiFlush();
+        // drawn twice, over black and over white: every pixel's coverage comes out exact (anti-aliased icon edges used to
+        // keep a dark fringe of the panel colour), and translucent highlights stay translucent; the rest turns to glass
         let n = (cr.right * h * 4) as usize;
-        if !bgbits.is_null() {
-            glass_alpha(std::slice::from_raw_parts_mut(bits, n), std::slice::from_raw_parts(bgbits, n), (GLASS_DOCK * i18n::style::bar_opacity() as u32 / 100) as u8);
-            round_corners(std::slice::from_raw_parts_mut(bits, n), cr.right, h, sc(12));
-        }
-        SelectObject(bdc, bold);
-        DeleteObject(bgb);
-        DeleteDC(bdc);
+        FillRect(dc, &cr, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        content(dc);
+        GdiFlush();
+        let blk = std::slice::from_raw_parts(bits, n).to_vec();
+        FillRect(dc, &cr, GetStockObject(WHITE_BRUSH) as HBRUSH);
+        content(dc);
+        GdiFlush();
+        let px = std::slice::from_raw_parts_mut(bits, n);
+        compose(px, &blk, tint, strength);
+        let (rc, rk) = if DOCK_LIGHT.get() { (rgb(0, 0, 0), 0.13) } else { (rgb(255, 255, 255), 0.2) };
+        rim(px, cr.right, h, sc(12), sc(1) as f32, rc, rk);
+        round_corners(px, cr.right, h, sc(12));
         let (size, src) = (SIZE { cx: cr.right, cy: h }, POINT { x: 0, y: 0 });
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
     } else {
+        // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        content(dc);
         BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
     }
     SelectObject(dc, of);
