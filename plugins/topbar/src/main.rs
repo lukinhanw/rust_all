@@ -41,6 +41,7 @@ mod settings;
 mod thumbs;
 mod menubar; // the dock style's menu bar at the top of the screen
 mod roundmax; // maximized windows keep their round corners
+mod mag; // the dock's magnification
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -111,14 +112,14 @@ unsafe fn bar_x_w() -> (i32, i32) {
         // as wide as its buttons (Start and the apps), like the macOS dock
         let n = BTNS.with_borrow(|b| b.len()) as i32;
         let w = (n * (dock_bw() + sc(4)) - sc(4) + 2 * sc(DOCK_PAD)).max(sc(120)).min(cx);
-        ((cx - w) / 2, w)
+        ((cx - w) / 2 - mag::reserve(), w + 2 * mag::reserve()) // with the magnification's room at both sides
     } else {
         (0, cx)
     }
 }
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
 unsafe fn bar_y() -> i32 {
-    if at_top() { -bar_off() } else { bar_top() + bar_off() }
+    if at_top() { -bar_off() } else { bar_top() + bar_off() - mag::head() }
 }
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 unsafe fn pop_y(h: i32) -> i32 {
@@ -534,7 +535,8 @@ unsafe fn show_tip(s: String, cx: i32) {
         return;
     }
     let x = (cx - w / 2).clamp(sc(4), GetSystemMetrics(SM_CXSCREEN) - w - sc(4));
-    let y = if at_top() { bar_h() - bar_off() + sc(6) } else if menubar::from_top() { menubar::height() + sc(6) } else { bar_top() + bar_off() - h - sc(6) };
+    let grown = if mag::on() { mag::head() } else { 0 }; // above the grown icon
+    let y = if at_top() { bar_h() - bar_off() + sc(6) } else if menubar::from_top() { menubar::height() + sc(6) } else { bar_top() + bar_off() - h - sc(6) - grown };
     SetWindowPos(tw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(tw, null(), 1);
 }
@@ -798,7 +800,7 @@ unsafe fn place(hwnd: HWND) {
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE);
     } else {
-        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + mag::head(), SWP_NOACTIVATE);
     }
     menubar::place();
     InvalidateRect(hwnd, null(), 0);
@@ -813,7 +815,7 @@ unsafe fn fit_dock(hwnd: HWND) {
     GetWindowRect(hwnd, &mut r);
     let (x, w) = bar_x_w();
     if r.right - r.left != w {
-        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + mag::head(), SWP_NOACTIVATE);
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -856,34 +858,43 @@ unsafe fn dock_glass() -> (u32, f32) {
     if light { (rgb(246, 246, 249), 0.6 * op) } else { (pal().bg, GLASS_DOCK as f32 / 255.0 * op) }
 }
 
-/// The dock picture drawn over black (`blk`) and over white (`px`, replaced): a pixel's coverage is how much the white
-/// shows through, its colour what was drawn over the black. Whatever is uncovered becomes glass, `tint` at strength `g`.
+/// Signed distance of the point (`fx`, `fy`) inside the rounded rectangle `p` (left, top, right, bottom; corner radius
+/// `r`): positive inside, negative outside.
+fn inside(fx: f32, fy: f32, p: [f32; 4], r: f32) -> f32 {
+    let r = r.min((p[2] - p[0]) / 2.0).min((p[3] - p[1]) / 2.0).max(0.0);
+    let (dx, dy) = (fx - fx.clamp(p[0] + r, p[2] - r), fy - fy.clamp(p[1] + r, p[3] - r));
+    if dx == 0.0 && dy == 0.0 { (fx - p[0]).min(fy - p[1]).min(p[2] - fx).min(p[3] - fy) } else { r - (dx * dx + dy * dy).sqrt() }
+}
+
+/// The dock picture `w` px wide drawn over black (`blk`) and over white (`px`, replaced): a pixel's coverage is how much
+/// the white shows through, its colour what was drawn over the black. Uncovered pixels in the panel `p` (rounded by `r`,
+/// anti-aliased) become glass, `tint` at strength `g`; outside it they stay clear (a grown icon may reach out of it).
 /// Premultiplied BGRA for UpdateLayeredWindow.
-fn compose(px: &mut [u8], blk: &[u8], tint: u32, g: f32) {
+fn compose(px: &mut [u8], blk: &[u8], w: i32, p: [f32; 4], r: f32, tint: u32, g: f32) {
     let t = [(tint >> 16 & 255) as f32, (tint >> 8 & 255) as f32, (tint & 255) as f32]; // B, G, R
-    for (p, b) in px.chunks_exact_mut(4).zip(blk.chunks_exact(4)) {
-        let open = ((0..3).map(|i| p[i] as f32 - b[i] as f32).sum::<f32>() / (3.0 * 255.0)).clamp(0.0, 1.0);
+    for (i, (q, b)) in px.chunks_exact_mut(4).zip(blk.chunks_exact(4)).enumerate() {
+        let (x, y) = ((i as i32 % w) as f32 + 0.5, (i as i32 / w) as f32 + 0.5);
+        let g = g * (inside(x, y, p, r) + 0.5).clamp(0.0, 1.0);
+        let open = ((0..3).map(|i| q[i] as f32 - b[i] as f32).sum::<f32>() / (3.0 * 255.0)).clamp(0.0, 1.0);
         for i in 0..3 {
-            p[i] = (b[i] as f32 + open * g * t[i]).round().min(255.0) as u8;
+            q[i] = (b[i] as f32 + open * g * t[i]).round().min(255.0) as u8;
         }
-        p[3] = (((1.0 - open) + open * g) * 255.0).round().min(255.0) as u8;
+        q[3] = (((1.0 - open) + open * g) * 255.0).round().min(255.0) as u8;
     }
 }
 
-/// A hairline `width` px wide just inside the rounded edge (radius `r`) of a premultiplied picture, `c` at strength `k`:
-/// the glass gets a defined edge instead of fading into the wallpaper. Before round_corners.
-fn rim(px: &mut [u8], w: i32, h: i32, r: i32, width: f32, c: u32, k: f32) {
-    let r = r.min(w / 2).min(h / 2) as f32;
+/// A hairline `width` px wide just inside the edge of the panel `p` (rounded by `r`) of a premultiplied picture `w` px
+/// wide, `c` at strength `k`: the glass gets a defined edge instead of fading into the wallpaper.
+fn rim(px: &mut [u8], w: i32, p: [f32; 4], r: f32, width: f32, c: u32, k: f32) {
+    let h = (px.len() / 4) as i32 / w.max(1);
     let col = [(c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32];
-    for y in 0..h {
-        for x in 0..w {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (dx, dy) = (fx - fx.clamp(r, w as f32 - r), fy - fy.clamp(r, h as f32 - r));
-            let inside = if dx == 0.0 && dy == 0.0 { fx.min(fy).min(w as f32 - fx).min(h as f32 - fy) } else { r - (dx * dx + dy * dy).sqrt() };
-            if inside < -0.5 {
+    for y in (p[1].floor() as i32).max(0)..(p[3].ceil() as i32).min(h) {
+        for x in (p[0].floor() as i32).max(0)..(p[2].ceil() as i32).min(w) {
+            let d = inside(x as f32 + 0.5, y as f32 + 0.5, p, r);
+            if d < -0.5 {
                 continue;
             }
-            let cov = (width - inside + 0.5).clamp(0.0, 1.0) * k;
+            let cov = (width - d + 0.5).clamp(0.0, 1.0) * k * (d + 0.5).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
             }
@@ -892,22 +903,6 @@ fn rim(px: &mut [u8], w: i32, h: i32, r: i32, width: f32, c: u32, k: f32) {
                 px[i + j] = (px[i + j] as f32 * (1.0 - cov) + col[j] * cov).round() as u8;
             }
             px[i + 3] = (px[i + 3] as f32 * (1.0 - cov) + 255.0 * cov).round() as u8;
-        }
-    }
-}
-
-/// Clears the corners of a premultiplied BGRA picture `w` x `h` outside a radius `r`, anti-aliased (the dock's shape: a
-/// window region would leave jagged edges).
-fn round_corners(px: &mut [u8], w: i32, h: i32, r: i32) {
-    let r = r.min(w / 2).min(h / 2) as f32;
-    for y in 0..h {
-        for x in 0..w {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5); // pixel centres
-            let (dx, dy) = (fx - fx.clamp(r, w as f32 - r), fy - fy.clamp(r, h as f32 - r));
-            if dx == 0.0 && dy == 0.0 { continue; }
-            let cov = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            let i = ((y * w + x) * 4) as usize;
-            for c in &mut px[i..i + 4] { *c = (*c as f32 * cov) as u8; }
         }
     }
 }
@@ -1605,7 +1600,7 @@ fn dock_bw() -> i32 {
 fn layout(w: i32) -> Layout {
     if dock() {
         // the dock: Start and the apps only (the rest is on the menu bar)
-        return Layout { x0: sc(DOCK_PAD), bw: dock_bw(), gap: sc(4), power: (w, w), apps: (w, w), sys: (w, w), clock: (w, w) };
+        return Layout { x0: mag::reserve() + sc(DOCK_PAD), bw: dock_bw(), gap: sc(4), power: (w, w), apps: (w, w), sys: (w, w), clock: (w, w) };
     }
     full_layout(w, 90)
 }
@@ -1632,7 +1627,10 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
     let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
-    if !dock() {
+    if dock() {
+        return mag::hit(&l, x); // where the buttons are now, grown or not
+    }
+    {
         if x < sc(GEAR_X.0 + GEAR_X.1) {
             return GEAR;
         }
@@ -2331,6 +2329,7 @@ unsafe fn paint(hwnd: HWND) {
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
     let (tint, strength) = if glassy { dock_glass() } else { (0, 0.0) };
+    let magt = if dock() { mag::step() } else { 0.0 };
     // everything on the bar; run once over the bar's background, or twice for the dock's glass (see below)
     let content = |dc: HDC| {
     'horiz: {
@@ -2341,7 +2340,8 @@ unsafe fn paint(hwnd: HWND) {
     }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
+    let (top, bot) = (mag::head() + sc(4), h - sc(4)); // the dock's panel sits under the room for grown icons
+    let slots = if dock() { mag::now(&l) } else { vec![] };
     let mid = (top + bot) / 2;
     let hot = HOT.get();
     let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
@@ -2372,28 +2372,33 @@ unsafe fn paint(hwnd: HWND) {
         for (i, b) in btns.iter().enumerate() {
             let x = l.x0 + (i as i32 + lead()) * (l.bw + l.gap);
             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
+            // in the dock: where the button is now and how much it grew; it grows upward from the panel's bottom
+            let (s, cx) = slots.get(i).map_or((1.0, x + l.bw / 2), |&(sx, sw, s)| (s, (sx + sw / 2.0) as i32));
+            let r = if dock() { RECT { left: cx - (l.bw as f32 * s / 2.0) as i32, top: bot - ((bot - top) as f32 * s) as i32, right: cx + (l.bw as f32 * s / 2.0) as i32, bottom: bot } } else { r };
+            let bmid = if dock() { bot - ((bot - mid) as f32 * s) as i32 } else { mid };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
             if dock() {
-                // a lit, translucent highlight like macOS's (stronger on the light glass), not a solid block
-                let (hov, on) = if DOCK_LIGHT.get() { (0.42, 0.68) } else { (0.10, 0.17) };
-                let k = (hov * th).max(on * ta) + 0.15 * tp;
+                // hover: a lit, translucent highlight like macOS's (stronger on the light glass); the app in front gets no
+                // box, only the mark under it
+                let hov = if DOCK_LIGHT.get() { 0.42 } else { 0.10 };
+                let k = hov * th + 0.15 * tp;
                 if k > 0.005 {
-                    fill_a(dc, r, rgb(255, 255, 255), sc(10), (k.min(1.0) * 255.0) as u8);
+                    fill_a(dc, r, rgb(255, 255, 255), (sc(10) as f32 * s) as i32, (k.min(1.0) * 255.0) as u8);
                 }
             } else if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
             if att && dock() {
-                fill_a(dc, r, pal().accent, sc(10), 70); // asking for attention: a light accent tint on the glass, not a block
+                fill_a(dc, r, pal().accent, (sc(10) as f32 * s) as i32, 70); // asking for attention: a light accent tint on the glass, not a block
             } else if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
-                let t = ((sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
-                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
+                let t = ((sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp) * s) as i32;
+                let (g, cx, mid) = ((sc(1) as f32 * s).max(1.0) as i32, (r.left + r.right) / 2, bmid);
                 let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
                 for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
@@ -2408,13 +2413,22 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
-            if !ic.is_null() {
+            let base = icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key));
+            let isz = base as i32;
+            if dock() {
+                // magnified from its bottom edge, drawn from the icon loaded at the magnified size (crisp at any size)
+                let big = mag::big(b);
+                let (src, gsz) = (if big.is_null() { ic } else { big }, (base * s) as i32);
+                let bottom = mid as f32 + base / 2.0 - sc(2) as f32 - sc(1) as f32 * th;
+                if !src.is_null() {
+                    mag::draw(dc, src, cx - gsz / 2, bottom as i32 - gsz, gsz);
+                }
+            } else if !ic.is_null() {
                 DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
             if !b.wins.is_empty() && dock() {
                 // a small dot under a running app, a short accent dash under the one in front (or asking for attention)
-                let (cx, py) = (x + l.bw / 2, bot - sc(4));
+                let py = bot - sc(4);
                 if act || att {
                     let pw = sc(6) + (sc(8) as f32 * ta) as i32;
                     fill(dc, RECT { left: cx - pw / 2, top: py, right: cx - pw / 2 + pw, bottom: py + sc(3) }, pal().accent, sc(3));
@@ -2457,10 +2471,24 @@ unsafe fn paint(hwnd: HWND) {
         content(dc);
         GdiFlush();
         let px = std::slice::from_raw_parts_mut(bits, n);
-        compose(px, &blk, tint, strength);
+        // the glass panel: around the buttons as they are now (wider while magnified), under the room for grown icons
+        let row = mag::now(&layout(cr.right));
+        let (first, last) = (row.first().copied().unwrap_or((0.0, 0.0, 1.0)), row.last().copied().unwrap_or((0.0, 0.0, 1.0)));
+        let pad = sc(DOCK_PAD) as f32;
+        let panel = [first.0 - pad, mag::head() as f32, last.0 + last.1 + pad, h as f32];
+        compose(px, &blk, cr.right, panel, sc(12) as f32, tint, strength);
         let (rc, rk) = if DOCK_LIGHT.get() { (rgb(0, 0, 0), 0.13) } else { (rgb(255, 255, 255), 0.2) };
-        rim(px, cr.right, h, sc(12), sc(1) as f32, rc, rk);
-        round_corners(px, cr.right, h, sc(12));
+        rim(px, cr.right, panel, sc(12) as f32, sc(1) as f32, rc, rk);
+        if magt > 0.01 {
+            // while magnified the room above the panel takes the pointer (alpha 1, invisible): moving up onto a grown icon
+            // or between two must not count as leaving the dock and shrink it under the pointer
+            for y in 0..(mag::head().min(h)) {
+                for x in (panel[0].max(0.0) as i32)..(panel[2].min(cr.right as f32) as i32) {
+                    let a = &mut px[((y * cr.right + x) * 4 + 3) as usize];
+                    *a = (*a).max(1);
+                }
+            }
+        }
         let (size, src) = (SIZE { cx: cr.right, cy: h }, POINT { x: 0, y: 0 });
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
@@ -3239,6 +3267,11 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
 
 /// A bar element's middle along the bar, from the bar's start.
 fn tip_x(l: &Layout, h: i32) -> i32 {
+    if dock() && h >= 0 {
+        if let Some(&(x, w, _)) = mag::now(l).get(h as usize) {
+            return (x + w / 2.0) as i32;
+        }
+    }
     match h {
         GEAR => sc(GEAR_X.0 + GEAR_X.1 / 2),
         SEARCH => l.x0 + l.bw / 2,
@@ -3378,6 +3411,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             menubar::set_from_top(false);
+            if dock() {
+                mag::hover((lp & 0xffff) as i16 as i32); // the icons follow the pointer every move
+                InvalidateRect(hwnd, null(), 0);
+            }
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
@@ -3392,6 +3429,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             hide_tip(hwnd);
             HOT.set(-1);
+            mag::leave();
             InvalidateRect(hwnd, null(), 0);
         }
         WM_MOUSEWHEEL => {
@@ -3631,14 +3669,17 @@ mod tests {
     }
 
     #[test]
-    fn dock_corners_are_cleared_and_the_middle_kept() {
-        let mut px = vec![200u8; 20 * 10 * 4];
-        super::round_corners(&mut px, 20, 10, 4);
-        assert_eq!(&px[..4], &[0, 0, 0, 0]); // top-left corner pixel: outside
-        let mid = ((5 * 20 + 10) * 4) as usize;
-        assert_eq!(&px[mid..mid + 4], &[200, 200, 200, 200]);
-        let edge = ((5 * 20) * 4) as usize; // left edge, middle row: inside the straight side
-        assert_eq!(px[edge + 3], 200);
+    fn dock_glass_fills_the_rounded_panel_only() {
+        // a 20 x 10 picture where nothing was drawn (black under black, white under white), the panel inset 4 px at the sides
+        let (w, h) = (20, 10);
+        let blk = vec![0u8; w * h * 4];
+        let mut px = vec![255u8; w * h * 4];
+        super::compose(&mut px, &blk, w as i32, [4.0, 0.0, 16.0, 10.0], 3.0, 0x00FF_FFFF, 0.5);
+        let a = |x: usize, y: usize| px[(y * w + x) * 4 + 3];
+        assert_eq!(a(10, 5), 128); // glass in the middle of the panel
+        assert_eq!(a(1, 5), 0); // clear beside it (room for the magnified row)
+        assert_eq!(a(4, 0), 0); // its rounded corner
+        assert!(super::inside(4.5, 5.0, [4.0, 0.0, 16.0, 10.0], 3.0) > 0.0);
     }
 
     #[test]
