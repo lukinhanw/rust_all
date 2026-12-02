@@ -769,11 +769,64 @@ fn icon_of(p: &PathBuf, dir: bool) -> i32 {
     if desk() && is_bin(p) { return bin_icon(); }
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let own = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr");
+    if !own { if let Some(i) = pack_icon(p, dir, &ext) { return i; } }
     let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
     let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
     unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, flags) };
     fi.iIcon
+}
+
+thread_local! {
+    static PACK: RefCell<std::collections::HashMap<(String, String), i32>> = RefCell::new(std::collections::HashMap::new()); // pack picture -> system image index
+    static KNOWN: RefCell<Option<Vec<(String, &'static str)>>> = const { RefCell::new(None) }; // known folders (lower-case path, pack name)
+}
+
+/// The pack name of a known folder (Desktop, Documents, Downloads, Pictures, Music, Videos, the user's own folder).
+fn known_name(p: &Path) -> Option<&'static str> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
+    let lp = p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    KNOWN.with_borrow_mut(|k| {
+        let list = k.get_or_insert_with(|| {
+            let mut v: Vec<(String, &'static str)> = [(&FOLDERID_Desktop, "desktop"), (&FOLDERID_Documents, "documents"), (&FOLDERID_Downloads, "downloads"), (&FOLDERID_Pictures, "pictures"), (&FOLDERID_Music, "music"), (&FOLDERID_Videos, "videos")]
+                .into_iter()
+                .filter_map(|(id, n)| sh::known_dir(id).map(|d| (d.to_string_lossy().to_lowercase(), n)))
+                .collect();
+            if let Some(home) = env::var_os("USERPROFILE") { v.push((home.to_string_lossy().to_lowercase(), "home")); }
+            v
+        });
+        list.iter().find(|(d, _)| *d == lp).map(|(_, n)| *n)
+    })
+}
+
+/// The icon pack's picture for a file or folder (see winrust_common::icons), added once to every one of this process's
+/// system image lists (small, large, extra large: the shell keeps their indexes in step, an index means the same picture
+/// in each), so the details view, the thumbnails and the desktop all show it. None without a picture, or when
+/// the lists are not in step (nothing is added then).
+fn pack_icon(p: &Path, dir: bool, ext: &str) -> Option<i32> {
+    use winrust_common::icons;
+    let (kind, name) = icons::pick(ext, dir, if dir { known_name(p) } else { None })?;
+    let name = if kind == "folders" && icons::file(kind, &name).is_none() { "folder".to_string() } else { name };
+    if let Some(i) = PACK.with_borrow(|m| m.get(&(kind.to_string(), name.clone())).copied()) { return (i >= 0).then_some(i); }
+    let idx = icons::file(kind, &name).and_then(|_| unsafe {
+        const IID_IIMAGELIST: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+        // not the jumbo list: it refuses new icons (and nothing here draws from it)
+        let lists: Vec<HIMAGELIST> = [SHIL_LARGE, SHIL_SMALL, SHIL_EXTRALARGE, SHIL_SYSSMALL].into_iter().filter_map(|k| {
+            let mut il: *mut std::ffi::c_void = ptr::null_mut();
+            SHGetImageList(k as i32, &IID_IIMAGELIST, &mut il);
+            (!il.is_null()).then_some(il as HIMAGELIST)
+        }).collect();
+        let n = lists.first().map(|&l| ImageList_GetImageCount(l))?;
+        if lists.len() < 4 || lists.iter().any(|&l| ImageList_GetImageCount(l) != n) { return None; }
+        let added: Vec<i32> = lists.iter().map(|&l| {
+            let (mut cx, mut cy) = (0, 0);
+            ImageList_GetIconSize(l, &mut cx, &mut cy);
+            ImageList_ReplaceIcon(l, -1, icons::hicon(kind, &name, cx.max(16)))
+        }).collect();
+        (added.iter().all(|&i| i == n)).then_some(n)
+    });
+    PACK.with_borrow_mut(|m| m.insert((kind.to_string(), name), idx.unwrap_or(-1)));
+    idx
 }
 
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
@@ -2253,7 +2306,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_STATE != 0 && it.stateMask & LVIS_CUT != 0 && sh::is_cut(&dir.join(&r.name)) { it.state |= LVIS_CUT; }
                             if it.mask & LVIF_STATE != 0 && it.stateMask & LVIS_DROPHILITED != 0 && DROP_ROW.load(Relaxed) == i as isize { it.state |= LVIS_DROPHILITED; }
                             if it.mask & LVIF_IMAGE != 0 && *thumbs {
-                                if r.thumb == -2 {
+                                if r.thumb == -2 && r.dir && winrust_common::icons::file("folders", "folder").is_some() {
+                                    r.thumb = -1; // a folder: the icon pack's picture, not the shell's folder preview
+                                } else if r.thumb == -2 {
                                     r.thumb = -1;
                                     if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
                                 }

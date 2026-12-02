@@ -144,6 +144,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
         fs::create_dir_all(rx_dir()).map_err(|e| e.to_string())?;
         let (fm, sh) = (rx_dir().join("rust-explorer.exe"), rx_dir().join("rs-shell.exe"));
         put(&d.join("rust-explorer.exe"), &fm)?;
+        super::put_icons(); // folder and file type icons
         put(&d.join("rs-shell.exe"), &sh)?;
         // what Windows had, saved once (an update must not overwrite it with our own 0)
         if reg_dword(RX_STATE, "AutoRestartShell").is_none() {

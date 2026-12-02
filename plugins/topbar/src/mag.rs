@@ -106,6 +106,17 @@ pub fn hit(l: &Layout, x: i32) -> i32 {
 /// The icon of button `b` at the magnified size (cached by the file it comes from), null when there is no file to ask
 /// (an app in a generic host keeps its window's icon).
 pub unsafe fn big(b: &Btn) -> HICON {
+    // the icon pack's picture of the app (apps\<exe name>.png), when it has one
+    let exe = match b.pin {
+        Some(p) => PINS.with_borrow(|pins| pins.get(p).map(|p| p.target.clone())).unwrap_or_default(),
+        None => b.wins.first().map(|&w| exe_of(w)).unwrap_or_default(),
+    };
+    if let Some(stem) = std::path::Path::new(&exe).file_stem() {
+        let h = winrust_common::icons::hicon("apps", &stem.to_string_lossy(), (icon_px() as f32 * max()).ceil() as i32);
+        if !h.is_null() {
+            return h;
+        }
+    }
     let src = match b.pin {
         Some(p) => PINS.with_borrow(|pins| pins.get(p).map(|p| resolve_cmd(&wstr_of(&p.lnk)))),
         None => b.wins.first().map(|&w| exe_of(w)).filter(|e| !e.is_empty() && !is_host(e)),

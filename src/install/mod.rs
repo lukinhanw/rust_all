@@ -79,6 +79,20 @@ pub(crate) fn reg_str(key: &str, name: &str) -> Option<String> {
 }
 
 include!(concat!(env!("OUT_DIR"), "/payload.rs")); // PAYLOAD: the exes listed in payload.txt, embedded by build.rs
+include!(concat!(env!("OUT_DIR"), "/icons.rs")); // ICONS: the icon pack (assets\icons\whitesur), embedded by build.rs
+
+/// The macOS-style icon pack (WhiteSur, GPL-3.0, its licence goes with it) to %ProgramData%\WinRust\icons, where topbar
+/// and rust-explorer look for it (winrust_common::icons). A failure only costs the icons.
+pub(crate) fn put_icons() {
+    let root = program_data().join(r"WinRust\icons");
+    for (name, bytes) in ICONS.iter() {
+        let dst = root.join(name);
+        if let Some(d) = dst.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        let _ = fs::write(dst, bytes);
+    }
+}
 
 /// Update without rebuilding the launcher: an exe in `payload\` next to this one (or two levels up, the cargo
 /// target\release layout) wins over the embedded copy. Trust level = the launcher exe's own folder. Two levels up only from

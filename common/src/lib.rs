@@ -12,6 +12,7 @@ use std::{
 pub mod desktop;
 pub mod dpi;
 pub mod fg;
+pub mod icons; // the macOS-style icon pack (WhiteSur) and the user's own icons
 pub mod journal;
 pub mod launch;
 pub mod mem;
