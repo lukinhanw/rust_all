@@ -11,6 +11,14 @@ thread_local! {
     // the last bar the pointer or a click was on: popups (flyouts, tips, menus) open next to it
     static TOP_SRC: Cell<bool> = const { Cell::new(false) };
     static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new()); // exe -> its product name
+    // the menu titles as last drawn: (left, right, what it opens), and the window and app name they belong to
+    static TITLES: RefCell<(Vec<(i32, i32, appmenu::Title)>, HWND, String)> = const { RefCell::new((Vec::new(), null_mut(), String::new())) };
+}
+
+/// Hover / click keys of the menu titles: MENU0 - index.
+const MENU0: i32 = -2000;
+fn is_title(h: i32) -> bool {
+    (MENU0 - 99..=MENU0).contains(&h)
 }
 
 /// Height of the menu bar.
@@ -143,9 +151,10 @@ unsafe fn product_name(exe: &str) -> String {
     name
 }
 
-/// (app name, window title) of the window in front; the desktop when there is none.
-unsafe fn front() -> (String, String) {
-    let w = GetForegroundWindow();
+/// (app name, window title, the window) of the window in front; the desktop (and a null window) when there is none.
+unsafe fn front() -> (String, String, HWND) {
+    // our own popup (an open menu) holds the foreground: the app stays the last one in front, not the desktop
+    let w = app_window();
     let mut cls = [0u16; 64];
     let n = if w.is_null() { 0 } else { GetClassNameW(w, cls.as_mut_ptr(), 64).max(0) as usize };
     let class = String::from_utf16_lossy(&cls[..n]);
@@ -153,18 +162,18 @@ unsafe fn front() -> (String, String) {
     GetWindowThreadProcessId(w, &mut pid);
     let desk = t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de Trabalho", zh: "桌面").to_string();
     if w.is_null() || pid == std::process::id() || matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") || (class == "RustExplorer" && GetWindowTextLengthW(w) == 0) {
-        return (desk, String::new());
+        return (desk, String::new(), null_mut());
     }
     let mut b = [0u16; 256];
     let tl = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
     let title = String::from_utf16_lossy(&b[..tl]);
     let exe = exe_of(w);
     if is_host(&exe) {
-        return (title, String::new()); // a Store app inside ApplicationFrameHost: its title is its name
+        return (title, String::new(), w); // a Store app inside ApplicationFrameHost: its title is its name
     }
     let name = product_name(&exe);
     let title = if title == name { String::new() } else { title };
-    (name, title)
+    (name, title, w)
 }
 
 /// One-line clock for the menu bar: "seg 30 nov  13:38".
@@ -214,17 +223,36 @@ unsafe fn paint(hwnd: HWND) {
     glow(dc, GEAR, hot == GEAR, gr, bg, pal().hover, sc(8));
     SelectObject(dc, f_glyph);
     text(dc, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.6) }, DT_CENTER);
-    let (name, title) = front();
-    let x = gr.right + sc(10);
+    // then the app's menus, like macOS: its name in bold (its own menu), its real menus, Window; the window title after
+    let (name, title, fw) = front();
+    let mut x = gr.right + sc(4);
     let room = l.x0 - sc(24);
-    SelectObject(dc, f_bold);
-    let mut nr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    DrawTextW(dc, wide(&name).as_ptr(), -1, &mut nr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    let nr = RECT { left: x, top, right: (x + nr.right).min(room), bottom: bot };
-    text(dc, &name, nr, pal().text, DT_LEFT);
-    if !title.is_empty() && nr.right + sc(18) < room {
+    let mut list = appmenu::titles(fw, hwnd);
+    if list.is_empty() {
+        list.push((String::new(), appmenu::Title::App)); // the desktop: its name only
+    }
+    let mut drawn = vec![];
+    for (i, (label, t)) in list.into_iter().enumerate() {
+        let label = if i == 0 { name.clone() } else { label };
+        SelectObject(dc, if i == 0 { f_bold } else { f_txt });
+        let mut m = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        DrawTextW(dc, wide(&label).as_ptr(), -1, &mut m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        let r = RECT { left: x, top, right: (x + m.right + sc(20)).min(room), bottom: bot };
+        if r.right - r.left < sc(30) {
+            break; // no room left (a long app name or many menus)
+        }
+        let key = MENU0 - i as i32;
+        if !fw.is_null() {
+            glow(dc, key, hot == key, r, bg, pal().hover, sc(8));
+        }
+        text(dc, &label, RECT { left: r.left + sc(10), right: r.right - sc(6), ..r }, pal().text, DT_LEFT);
+        drawn.push((r.left, r.right, t));
+        x = r.right;
+    }
+    TITLES.set((if fw.is_null() { vec![] } else { drawn }, fw, name));
+    if !title.is_empty() && x + sc(18) < room {
         SelectObject(dc, f_txt);
-        text(dc, &title, RECT { left: nr.right + sc(18), top, right: room, bottom: bot }, mix(pal().dim, pal().text, 0.3), DT_LEFT);
+        text(dc, &title, RECT { left: x + sc(18), top, right: room, bottom: bot }, mix(pal().dim, pal().text, 0.3), DT_LEFT);
     }
 
     // right: search and Task View, then the tray and system group, the power buttons and the clock (the bar's own drawing)
@@ -265,6 +293,9 @@ unsafe fn hit(x: i32) -> i32 {
     if x < sc(GEAR_X.0 + GEAR_X.1) {
         return GEAR;
     }
+    if let Some(i) = TITLES.with_borrow(|t| t.0.iter().position(|&(a, b, _)| x >= a && x < b)) {
+        return MENU0 - i as i32;
+    }
     if x >= l.apps.0 {
         return hit_right(&l, x);
     }
@@ -277,6 +308,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let bar = BAR.load(Relaxed) as HWND;
     match msg {
         WM_PAINT => paint(hwnd),
+        appmenu::WM_UIA_MENUS => {
+            appmenu::got_uia(wp, lp);
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 4 => {
             InvalidateRect(hwnd, null(), 0);
@@ -284,7 +319,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
             let h = HOT.get();
-            if h != NONE && !fly::any_open() {
+            if h != NONE && !is_title(h) && !fly::any_open() {
                 TOP_SRC.set(true);
                 show_tip(tip_text(h), cx(h));
             }
@@ -327,7 +362,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if h != NONE {
                 press(h);
             }
-            if h == NONE && msg == WM_RBUTTONDOWN {
+            if is_title(h) && msg == WM_LBUTTONDOWN {
+                let (t, w, name) = TITLES.with_borrow(|t| (t.0.get((MENU0 - h) as usize).map(|e| (e.0, e.2.clone())), t.1, t.2.clone()));
+                if let Some((left, t)) = t {
+                    appmenu::open(t, w, &name, left);
+                }
+            } else if h == NONE && msg == WM_RBUTTONDOWN {
                 fly::context_menu(x);
             } else {
                 click(h, msg == WM_LBUTTONDOWN, msg == WM_MBUTTONDOWN);

@@ -738,7 +738,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
         Kind::Menu => {
-            let heads: Vec<bool> = MITEMS.with_borrow(|m| m.iter().map(|it| it.head).collect());
+            let heads: Vec<bool> = MITEMS.with_borrow(|m| m.iter().map(|it| it.head || it.off).collect()); // captions and greyed items: no rect
             menu_rows().0.into_iter().enumerate().filter(|(i, _)| !heads[*i]).map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
         Kind::Start => {
@@ -779,6 +779,7 @@ pub struct MItem {
     pub head: bool,  // a section caption: small dim text, not clickable
     pub beta: bool,  // a red BETA at the right end
     pub swatch: u32, // a colour dot before the label (COLORREF), u32::MAX = none
+    pub off: bool,   // greyed out: shown, not clickable
 }
 
 impl MItem {
@@ -794,7 +795,7 @@ impl MItem {
         self
     }
     pub fn new(label: impl Into<String>) -> Self {
-        MItem { icon: null_mut(), label: label.into(), hint: "", on: false, danger: false, sep: false, head: false, beta: false, swatch: u32::MAX }
+        MItem { icon: null_mut(), label: label.into(), hint: "", on: false, danger: false, sep: false, head: false, beta: false, swatch: u32::MAX, off: false }
     }
     pub fn hint(mut self, h: &'static str) -> Self {
         self.hint = h;
@@ -812,6 +813,10 @@ impl MItem {
         self.sep = true;
         self
     }
+    pub fn off(mut self, off: bool) -> Self {
+        self.off = off;
+        self
+    }
 }
 
 type Pick = Box<dyn FnOnce(usize)>;
@@ -820,7 +825,7 @@ thread_local! {
     static MHEAD: RefCell<Option<(HICON, &'static str, String, String)>> = const { RefCell::new(None) }; // icon (or a glyph when null), title, subtitle
     static MPICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
 }
-const MW: i32 = 272; // menu width
+pub(crate) const MW: i32 = 272; // menu width
 const MROW: i32 = 38;
 const MHEAD_H: i32 = 58;
 
@@ -1680,6 +1685,17 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 // section captions have no rect of their own (not clickable): drawn straight from the row layout
                 SelectObject(dc, f_small);
                 for (it, (t, b)) in items.iter().zip(menu_rows().0) {
+                    if it.off && !it.head {
+                        // a greyed-out item: its row, dim, not clickable
+                        if it.sep {
+                            fill(dc, r(12, t - 5, w - 12, t - 4), pal().line, 0);
+                        }
+                        SelectObject(dc, f_txt);
+                        text(dc, &it.label, r(20, t, w - 20, b), mix(pal().dim, pal().bg, 0.35), DT_LEFT);
+                        SelectObject(dc, f_small);
+                        text(dc, it.hint, r(20, t, w - 20, b), mix(pal().dim, pal().bg, 0.5), DT_RIGHT);
+                        continue;
+                    }
                     if it.head {
                         if it.sep {
                             fill(dc, r(12, t - 5, w - 12, t - 4), pal().line, 0);

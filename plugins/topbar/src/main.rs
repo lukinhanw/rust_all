@@ -42,6 +42,7 @@ mod thumbs;
 mod menubar; // the dock style's menu bar at the top of the screen
 mod roundmax; // maximized windows keep their round corners
 mod mag; // the dock's magnification
+mod appmenu; // the app's menus on the menu bar
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
