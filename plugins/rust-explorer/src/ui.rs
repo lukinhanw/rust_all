@@ -33,7 +33,7 @@ const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 com
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
 const CLOSE: i32 = 200; // + index
-const CAP: i32 = 300; // + 0..2: close, minimize, maximize / restore (the red / yellow / green buttons)
+const CAP: i32 = 300; // + 0..2: minimize, maximize / restore, close (Windows' own buttons, at the right of the toolbar)
 
 thread_local! {
     static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each part of the path bar was painted (window coordinates)
@@ -463,12 +463,12 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 //
-// Like macOS's Finder: the left pane is a floating rounded panel the whole height of the window, with the red / yellow /
-// green window buttons at its top; on the right one toolbar row (back / forward, the folder's name, view, the file
-// commands, search), the tabs under it only while there are two or more, the list, and at the bottom the path bar and the
+// Like macOS's Finder: the left pane is a floating rounded panel the whole height of the window; on the right one toolbar
+// row (back / forward, the folder's name, view, the file commands, search, and Windows' minimize / maximize / close at
+// its right end), the tabs under it only while there are two or more, the list, and at the bottom the path bar and the
 // item count. The window has no title bar: the toolbar row and the top of the pane move it.
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, pill: RECT, search: RECT, view: RECT, cmds: Vec<RECT>, lights: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, pill: RECT, search: RECT, view: RECT, cmds: Vec<RECT>, caps: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
@@ -480,21 +480,15 @@ thread_local! {
 /// Height of the toolbar on top (tabs: n), the tab row under it only with two or more tabs.
 pub fn chrome_h(n: usize) -> i32 { sc(TOOL_H) + if n > 1 { sc(TABS_H) } else { 0 } }
 
-/// The red / yellow / green buttons, `x` = the first one's left edge, in a row `TOOL_H` high.
-fn lights_at(x: i32) -> Vec<RECT> {
-    let (d, mid) = (sc(12), sc(TOOL_H) / 2);
-    (0..3).map(|i| { let l = x + i * sc(20); rc(l, mid - d / 2, l + d, mid - d / 2 + d) }).collect()
-}
-
 fn layout(cw: i32, n: usize) -> Layout {
     let bs = sc(34);
     let (by0, by1) = ((sc(TOOL_H) - bs) / 2, (sc(TOOL_H) - bs) / 2 + bs);
-    // the window buttons sit in the pane; without the pane (narrow window) at the left end of the toolbar
-    let lights = if NAV_ON.get() { vec![] } else { lights_at(sc(16)) };
-    let x0 = lights.last().map_or(sc(14), |l| l.right + sc(18));
+    // minimize, maximize / restore, close: square like Windows 11's caption buttons, the toolbar's height, at its right end
+    let caps: Vec<RECT> = (0..3).map(|i| rc(cw - (3 - i) * sc(46), 0, cw - (2 - i) * sc(46), sc(TOOL_H) - sc(12))).collect();
+    let x0 = sc(14);
     let back = rc(x0, by0, x0 + bs, by1);
     let fwd = rc(back.right, by0, back.right + bs, by1);
-    let search = rc(cw - sc(12) - bs, by0, cw - sc(12), by1);
+    let search = rc(caps[0].left - sc(12) - bs, by0, caps[0].left - sc(12), by1);
     // the file commands in one pill (only while the folder name keeps a usable width), the view button before them
     let cmds: Vec<RECT> = if cw >= sc(700) { (0..5).map(|i| { let r = search.left - sc(10) - (5 - i) * sc(32); rc(r, by0, r + sc(32), by1) }).collect() } else { vec![] };
     let vr = cmds.first().map_or(search.left - sc(10), |c| c.left - sc(10));
@@ -512,7 +506,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     } else {
         (vec![], vec![], rc(0, 0, 0, 0))
     };
-    Layout { tabs, close, plus, back, fwd, pill, search, view, cmds, lights }
+    Layout { tabs, close, plus, back, fwd, pill, search, view, cmds, caps }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -552,7 +546,7 @@ pub unsafe fn nc_hit(h: HWND, lp: LPARAM, def: LRESULT) -> LRESULT {
 }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (i, c) in l.lights.iter().enumerate() { if inside(&grow(c, sc(4)), x, y) { return CAP + i as i32; } }
+    for (i, c) in l.caps.iter().enumerate() { if inside(c, x, y) { return CAP + i as i32; } }
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
     for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (SEARCH, &l.search), (VIEW, &l.view), (PLUS, &l.plus)] {
@@ -658,29 +652,25 @@ unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: boo
 /// The surface of the toolbar's buttons: a pill a shade off the window.
 fn btn_bg() -> u32 { mix(listbg(), pal().text, if winrust_common::style::style().light() { 0.06 } else { 0.07 }) }
 
-/// The red / yellow / green window buttons; their signs (x, -, +) show while the pointer is over any of them.
-unsafe fn paint_lights(dc: HDC, lights: &[RECT], hot: i32, zoomed: bool) {
-    let over = (CAP..CAP + 3).contains(&hot);
-    let f = font(8, 700, winrust_common::style::icon_face()) as HFONT;
+/// Minimize, maximize / restore, close, like Windows 11's caption buttons: square, a soft hover, close turns red.
+unsafe fn paint_caps(dc: HDC, caps: &[RECT], hot: i32, base: u32, zoomed: bool) {
+    let f = font(10, 400, winrust_common::style::icon_face()) as HFONT;
     let of = SelectObject(dc, f);
-    for (i, r) in lights.iter().enumerate() {
-        let c = [rgb(255, 95, 87), rgb(254, 188, 46), rgb(40, 200, 64)][i];
-        fill_raw(dc, *r, mix(c, 0, 0.22), r.right - r.left); // the thin darker ring
-        fill_raw(dc, grow(r, -1), c, r.right - r.left - 2);
-        if over {
-            let g = match i { 0 => "\u{E8BB}", 1 => "\u{E921}", _ if zoomed => "\u{E923}", _ => "\u{E922}" };
-            text(dc, g, *r, mix(c, 0, 0.62), DT_CENTER);
-        }
+    for (i, r) in caps.iter().enumerate() {
+        let k = CAP + i as i32;
+        let red = 0x2311E8; // #E81123
+        let t = hv(k, hot == k);
+        if t > 0.01 { fill(dc, *r, mix(base, if i == 2 { red } else { pal().hover }, t), 0); }
+        let g = match i { 0 => "\u{E921}", 1 if zoomed => "\u{E923}", 1 => "\u{E922}", _ => "\u{E8BB}" };
+        text(dc, g, *r, if i == 2 && t > 0.5 { 0xFFFFFF } else { pal().text }, DT_CENTER);
     }
     SelectObject(dc, of);
     DeleteObject(f);
 }
 
-const fn rgb(r: u32, g: u32, b: u32) -> u32 { r | g << 8 | b << 16 }
-
-/// A click on window button `k` (CAP + 0..2): close, minimize, maximize / restore the window `main`.
-unsafe fn light_click(main: HWND, k: i32) {
-    let cmd = match k - CAP { 0 => SC_CLOSE, 1 => SC_MINIMIZE, _ if IsZoomed(main) != 0 => SC_RESTORE, _ => SC_MAXIMIZE };
+/// A click on window button `k` (CAP + 0..2): minimize, maximize / restore, close the window `main`.
+unsafe fn cap_click(main: HWND, k: i32) {
+    let cmd = match k - CAP { 0 => SC_MINIMIZE, 1 if IsZoomed(main) != 0 => SC_RESTORE, 1 => SC_MAXIMIZE, _ => SC_CLOSE };
     HOT.set(NONE);
     PostMessageW(main, WM_SYSCOMMAND, cmd as usize, 0);
 }
@@ -706,7 +696,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let (f_txt, f_title, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(15, 700, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT, font(11, 400, winrust_common::style::icon_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
 
-    paint_lights(dc, &l.lights, hot, IsZoomed(GetParent(hwnd)) != 0);
+    paint_caps(dc, &l.caps, hot, base, IsZoomed(GetParent(hwnd)) != 0);
 
     // back / forward: one pill split in two
     let nav_pill = rc(l.back.left, l.back.top, l.fwd.right, l.fwd.bottom);
@@ -936,7 +926,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_LBUTTONUP => {
             // a window button acts on release over it, like Windows'
             let k = hit(&layout_now(), x, y);
-            if (CAP..CAP + 3).contains(&k) && PRESS.get().0 == k { light_click(GetParent(h), k); }
+            if (CAP..CAP + 3).contains(&k) && PRESS.get().0 == k { cap_click(GetParent(h), k); }
         }
         WM_MOUSEMOVE => {
             let k = hit(&layout_now(), x, y);
@@ -1140,7 +1130,6 @@ unsafe fn paint_nav(hwnd: HWND) {
     fill(dc, grow(&panel, -1), pb, sc(21));
     SetBkMode(dc, TRANSPARENT as i32);
     let hot = NAVHOT.get();
-    paint_lights(dc, &lights_at(panel.left + sc(12)), NAV_LIGHT.get(), IsZoomed(GetParent(hwnd)) != 0);
     let (f_txt, f_head, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(11, 600, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT, font(10, 400, ui_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
     // where we are = the deepest item that contains the current folder
@@ -1194,15 +1183,6 @@ unsafe fn paint_nav(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-thread_local! {
-    static NAV_LIGHT: Cell<i32> = const { Cell::new(NONE) }; // the window button under the pointer in the pane (CAP + i)
-}
-
-/// The window button of the pane under (x, y), or NONE.
-fn nav_light(x: i32, y: i32) -> i32 {
-    lights_at(sc(NAV_M) + sc(12)).iter().position(|r| inside(&grow(r, sc(4)), x, y)).map_or(NONE, |i| CAP + i as i32)
-}
-
 pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     match m {
@@ -1210,35 +1190,25 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_NCHITTEST => {
-            // the top of the pane (over the window buttons' row, off them) moves the window like the toolbar
+            // the top of the pane, beside the toolbar, moves the window like it
             let mut pt = POINT { x, y };
             ScreenToClient(h, &mut pt);
-            if pt.y < sc(TOOL_H) && nav_light(pt.x, pt.y) == NONE { return HTTRANSPARENT as LRESULT; }
+            if pt.y < sc(TOOL_H) { return HTTRANSPARENT as LRESULT; }
             return HTCLIENT as LRESULT;
         }
         WM_MOUSEMOVE => {
             let k = nav_hit(y).map_or(-1, |i| i as i32);
-            let lk = nav_light(x, y);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            let row = NAVHOT.replace(k) != k;
-            let light = NAV_LIGHT.replace(lk) != lk;
-            if row || light { InvalidateRect(h, ptr::null(), 0); }
+            if NAVHOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
         }
-        WM_MOUSELEAVE => { NAVHOT.set(-1); NAV_LIGHT.set(NONE); InvalidateRect(h, ptr::null(), 0); }
+        WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
         WM_LBUTTONDOWN => {
-            let lk = nav_light(x, y);
-            if lk != NONE {
-                PRESS.set((lk, now()));
-            } else if let Some(i) = nav_hit(y) {
+            if let Some(i) = nav_hit(y) {
                 PRESS.set((5000 + i as i32, now()));
                 InvalidateRect(h, ptr::null(), 0);
                 PostMessageW(GetParent(h), WM_UI, 20, i as isize);
             }
-        }
-        WM_LBUTTONUP => {
-            let lk = nav_light(x, y);
-            if lk != NONE && PRESS.get().0 == lk { light_click(GetParent(h), lk); }
         }
         WM_RBUTTONUP => {
             // right click on a pinned folder: unpin it
