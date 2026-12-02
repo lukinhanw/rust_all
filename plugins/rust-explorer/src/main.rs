@@ -779,6 +779,7 @@ fn icon_of(p: &PathBuf, dir: bool) -> i32 {
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
 fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
     if !tab.is_null() { unsafe { InvalidateRect(tab, ptr::null(), 0) }; }
+    ui::relayout(); // the tab row shows with two or more tabs
 }
 
 /// The text of a desktop row. Rows from the public desktop carry absolute paths: only the file name is shown, and shortcuts
@@ -1095,6 +1096,7 @@ fn tab_close_at(h: HWND, i: usize) {
         st.active = if i < before { before - 1 } else { before.min(st.tabs.len() - 1) };
         (st.tab, Some(i == before))
     });
+    if was_active.is_some() { ui::relayout(); } // back to one tab: the tab row goes
     match was_active {
         Some(true) => { let a = ST.with_borrow(|st| st.active); tab_select(h, a); }
         Some(false) => tab_text(tab, 0, "", false),
@@ -2171,6 +2173,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
+            WM_LBUTTONDOWN if !desk() && ui::status_click(h, (lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32) => 0, // the path bar
             ui::WM_UI => {
                 match wp {
                     1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
@@ -2196,7 +2199,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         }
                     }
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { load(h, p); } } // a folder in the left pane
-                    21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
+                    21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path bar
                     _ => {}
                 }
                 0
