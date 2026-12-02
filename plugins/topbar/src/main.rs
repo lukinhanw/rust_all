@@ -18,7 +18,16 @@ use std::{
 #[macro_use]
 extern crate winrust_common;
 use winrust_common as i18n;
-use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+use winrust_common::style::{Pal, Style, card, on_accent, rgb, style, ui_face};
+
+thread_local! {
+    static PAL_OVER: Cell<Option<&'static Pal>> = const { Cell::new(None) };
+}
+/// The style's palette, or the one a painter put in place while it draws (the menu bar's light glass over a light
+/// wallpaper: dark text, like macOS).
+fn pal() -> &'static Pal {
+    PAL_OVER.get().unwrap_or_else(winrust_common::style::pal)
+}
 mod clip;
 mod cliphist; // Win+V: the clipboard history without Explorer
 mod fly;
@@ -831,6 +840,8 @@ pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
 /// more (over the top of the wallpaper it all but vanished); icons and text stay solid.
 const GLASS_DOCK: u32 = 70;
 const GLASS_MENU: u32 = 80;
+/// The menu bar's light glass (over a light wallpaper, dark text): thin, it thickens only where the text needs it.
+const GLASS_MENU_LIGHT: u32 = 64;
 
 thread_local! {
     static DOCK_LIGHT: Cell<bool> = const { Cell::new(false) }; // the dock's glass is the light one (a light wallpaper behind)

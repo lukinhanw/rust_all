@@ -193,6 +193,11 @@ unsafe fn paint(hwnd: HWND) {
     let bmp = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     let dc = CreateCompatibleDC(wdc);
     let old = SelectObject(dc, bmp);
+    // over a light wallpaper: light, thin glass and dark text (a dark glass had to get nearly solid to keep white text
+    // readable there); over a dark one the style's own colours
+    let wall = wall_strip(false, height());
+    let light = wall.is_some_and(|s| prefers_dark_text(s.avg));
+    PAL_OVER.set(if light { Some(light_pal(winrust_common::style::pal().accent)) } else { None });
     let bg = pal().bg;
     fill(dc, cr, bg, 0);
     SetBkMode(dc, TRANSPARENT as i32);
@@ -234,8 +239,12 @@ unsafe fn paint(hwnd: HWND) {
     GdiFlush();
     let n = (w * h * 4) as usize;
     let plain: Vec<u8> = [(bg >> 16 & 255) as u8, (bg >> 8 & 255) as u8, (bg & 255) as u8, 0].repeat((w * h) as usize);
-    let glass = (GLASS_MENU * i18n::style::bar_opacity() as u32 / 100) as u8;
-    glass_alpha(std::slice::from_raw_parts_mut(bits as *mut u8, n), &plain, readable_glass(bg, pal().text, glass));
+    let base = if light { GLASS_MENU_LIGHT } else { GLASS_MENU };
+    let glass = (base * i18n::style::bar_opacity() as u32 / 100) as u8;
+    // the text must read over the part of the wallpaper least like the glass: its darkest column under dark text
+    let behind = wall.map(|s| if light { s.dark } else { s.light });
+    glass_alpha(std::slice::from_raw_parts_mut(bits as *mut u8, n), &plain, glass_for(bg, pal().text, glass, behind));
+    PAL_OVER.set(None);
     let (size, src) = (SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
@@ -370,8 +379,34 @@ fn glass_for(bg: u32, text: u32, base: u8, wall: Option<[f32; 3]>) -> u8 {
     (a.min(0.9) * 255.0).round().max(base as f32) as u8
 }
 
-unsafe fn readable_glass(bg: u32, text: u32, base: u8) -> u8 {
-    glass_for(bg, text, base, wall_top())
+/// Does dark text read better than light text over `wall` (sRGB 0..1)? It does from a mid grey up: macOS turns its menu
+/// bar text dark over a light wallpaper at about that point.
+fn prefers_dark_text(wall: [f32; 3]) -> bool {
+    let (w, dark, white) = (luminance(wall), luminance(rgbf(LIGHT_TEXT)), luminance([0.96, 0.96, 0.97]));
+    contrast(w, dark) > contrast(w, white)
+}
+
+const LIGHT_TEXT: u32 = rgb(28, 28, 32);
+
+/// The menu bar's colours on its light glass, with the style's accent: one leaked copy per accent (a theme change).
+fn light_pal(accent: u32) -> &'static Pal {
+    thread_local! {
+        static CACHE: Cell<Option<&'static Pal>> = const { Cell::new(None) };
+    }
+    if let Some(p) = CACHE.get().filter(|p| p.accent == accent) {
+        return p;
+    }
+    let p: &'static Pal = Box::leak(Box::new(Pal {
+        bg: rgb(246, 246, 249),
+        line: rgb(205, 205, 214),
+        hover: rgb(222, 222, 230),
+        active: rgb(212, 212, 222),
+        accent,
+        text: LIGHT_TEXT,
+        dim: rgb(92, 92, 102),
+    }));
+    CACHE.set(Some(p));
+    p
 }
 
 thread_local! {
@@ -379,16 +414,12 @@ thread_local! {
     static WALL: RefCell<[(Option<std::time::Instant>, Option<std::time::SystemTime>, Option<Strip>); 2]> = const { RefCell::new([(None, None, None); 2]) };
 }
 
-/// The colours (sRGB 0..1) of a strip of the wallpaper: its average and its lightest column.
+/// The colours (sRGB 0..1) of a strip of the wallpaper: its average, its lightest and its darkest column.
 #[derive(Clone, Copy)]
 pub(crate) struct Strip {
     pub avg: [f32; 3],
     pub light: [f32; 3],
-}
-
-/// The lightest colour of the wallpaper where the menu bar covers it.
-unsafe fn wall_top() -> Option<[f32; 3]> {
-    wall_strip(false, height()).map(|s| s.light)
+    pub dark: [f32; 3],
 }
 
 /// A strip `px` high of what the desktop shows on the primary monitor ("fill" of %LOCALAPPDATA%\rs-shell\wallpaper.bmp):
@@ -448,7 +479,8 @@ unsafe fn measure(path: &std::path::Path, bottom: bool, px_high: i32) -> Option<
             let cols: Vec<[f32; 3]> = (0..dw as usize).map(col).collect();
             let avg = [0, 1, 2].map(|i| cols.iter().map(|c| c[i]).sum::<f32>() / cols.len() as f32);
             let light = cols.iter().copied().max_by(|a, b| luminance(*a).total_cmp(&luminance(*b))).unwrap_or(avg);
-            out = Some(Strip { avg, light });
+            let dark = cols.iter().copied().min_by(|a, b| luminance(*a).total_cmp(&luminance(*b))).unwrap_or(avg);
+            out = Some(Strip { avg, light, dark });
             SelectObject(sdc, o1);
             SelectObject(ddc, o2);
             DeleteDC(sdc);
@@ -475,5 +507,15 @@ mod glass_tests {
         let light = glass_for(bg, text, 80, Some([0.70, 0.82, 0.92])); // the light blue sky behind it on this PC
         assert!(light > 120, "{light}");
         assert!(light <= 230);
+    }
+
+    #[test]
+    fn dark_text_over_a_light_wallpaper_and_its_glass_stays_thin() {
+        use super::{LIGHT_TEXT, prefers_dark_text};
+        assert!(prefers_dark_text([0.70, 0.80, 0.91])); // the light blue under the menu bar on this PC
+        assert!(!prefers_dark_text([0.10, 0.12, 0.18])); // a dark wallpaper keeps the light text
+        // the darkest part of that light wallpaper: a thin light glass is enough for the dark text
+        let a = glass_for(rgb(246, 246, 249), LIGHT_TEXT, 64, Some([0.42, 0.48, 0.58]));
+        assert!(a < 140, "{a}");
     }
 }
