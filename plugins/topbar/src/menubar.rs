@@ -312,6 +312,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             appmenu::got_uia(wp, lp);
             InvalidateRect(hwnd, null(), 0);
         }
+        appmenu::WM_UIA_ITEMS => appmenu::got_items(lp),
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 4 => {
             InvalidateRect(hwnd, null(), 0);

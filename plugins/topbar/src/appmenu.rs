@@ -1,7 +1,7 @@
 //! The menus of the app in front, on the menu bar: like macOS, always the app's own menu (hide, quit) and a Window menu
 //! (minimize, zoom, halves, its windows), and between them the app's real menus when it has any we can reach:
 //! a classic Win32 menu bar (GetMenu: shown here, its commands sent back as WM_COMMAND) or one exposed through UI
-//! Automation (the new Notepad: read on a worker thread, a click opens the app's own menu). Most Chromium / Electron
+//! Automation (the new Notepad: read on a worker thread, shown here too, see uia_menu). Most Chromium / Electron
 //! apps (VS Code, browsers, Discord) draw their menus themselves and expose none: they get the two fixed menus only.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
@@ -22,9 +22,21 @@ thread_local! {
 }
 
 pub const WM_UIA_MENUS: u32 = WM_APP + 60; // worker -> menu bar: wp = window, lp = Box<Vec<String>>
+pub const WM_UIA_ITEMS: u32 = WM_APP + 61; // worker -> menu bar: lp = Box<UiaMenu>, the items of one of the app's menus
+
+static MB: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the menu bar window
+
+/// The items of one of an app's UI Automation menus, read on a worker thread, to show under the menu bar.
+pub struct UiaMenu {
+    w: isize,
+    path: Vec<usize>, // which menu: the menu bar item, then the submenu items leading to it
+    cx: i32,
+    items: Vec<uia::Item>,
+}
 
 /// The titles to show for window `w` (null: the desktop, nothing to show): the app's menu, its real menus, Window.
 pub unsafe fn titles(w: HWND, mb: HWND) -> Vec<(String, Title)> {
+    MB.store(mb as isize, Relaxed);
     if w.is_null() {
         return vec![];
     }
@@ -114,14 +126,60 @@ pub unsafe fn open(t: Title, w: HWND, name: &str, left: i32) {
         Title::App => app_menu(w, name, cx),
         Title::Window => window_menu(w, cx),
         Title::Win32(m, i) => win32_menu(w, GetSubMenu(m, i), i as usize, cx),
-        Title::Uia(i) => {
-            let w = w as isize;
+        Title::Uia(i) => uia_menu(w as isize, vec![i], cx),
+    }
+}
+
+/// One of the app's UI Automation menus under the menu bar, like a classic one. Its items exist only while the app's
+/// menu is open (WinUI builds them then): a worker opens it, reads them and closes it again (the app's menu shows for an
+/// instant), then the menu bar shows them (got_items). Clicking a title used to open the app's own menu down in its
+/// window instead.
+unsafe fn uia_menu(w: isize, path: Vec<usize>, cx: i32) {
+    thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let items = uia::read(w, &path).unwrap_or_default();
+        let m = Box::new(UiaMenu { w, path, cx, items });
+        PostMessageW(MB.load(Relaxed) as HWND, WM_UIA_ITEMS, 0, Box::into_raw(m) as isize);
+    });
+}
+
+/// The worker's answer (WM_UIA_ITEMS): the menu under the menu bar; a submenu opens as the next menu at the same place,
+/// a command goes to the app's own item. Nothing read (an app that builds its menus some other way): its own menu opens.
+pub unsafe fn got_items(lp: LPARAM) {
+    let UiaMenu { w, path, cx, items } = *Box::from_raw(lp as *mut UiaMenu);
+    if IsWindow(w as HWND) == 0 {
+        return;
+    }
+    if items.is_empty() {
+        if path.len() == 1 {
             thread::spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                uia::expand(w, i);
+                uia::expand(w, path[0]);
             });
         }
+        return;
     }
+    let subs: Vec<bool> = items.iter().map(|it| it.sub).collect();
+    let list = items
+        .into_iter()
+        .map(|it| {
+            let m = fly::MItem::new(it.name).hint(if it.sub { "›" } else { "" }).on(it.on).off(it.off);
+            if it.sep { m.sep() } else { m }
+        })
+        .collect();
+    fly::menu(cx, None, list, move |k| unsafe {
+        let mut p = path.clone();
+        p.push(k);
+        if subs.get(k) == Some(&true) {
+            uia_menu(w, p, cx);
+        } else {
+            force_fg(w as HWND);
+            thread::spawn(move || {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                uia::invoke(w, &p);
+            });
+        }
+    });
 }
 
 /// Windows of the app `w` belongs to (its dock button's), `w` itself when it has no button.
@@ -281,6 +339,123 @@ mod uia {
         let all = bar.FindAll(TreeScope_Children, &a.CreatePropertyCondition(UIA_ControlTypePropertyId, &int(UIA_MenuItemControlTypeId.0))?)?;
         let n = all.Length()?;
         Ok((all, n))
+    }
+
+    /// One item of an app's open menu, as the menu bar shows it.
+    pub struct Item {
+        pub name: String,
+        pub on: bool,  // a checked toggle (Status bar ✓)
+        pub off: bool, // greyed
+        pub sub: bool, // opens a submenu
+        pub sep: bool, // a separator above it
+    }
+
+    fn arr(a: &IUIAutomationElementArray) -> Vec<IUIAutomationElement> {
+        let n = unsafe { a.Length() }.unwrap_or(0);
+        (0..n).filter_map(|i| unsafe { a.GetElement(i) }.ok()).collect()
+    }
+
+    /// The menus open in window `root` now (WinUI's MenuFlyout and its submenus: Menu controls inside the window).
+    unsafe fn open_menus(a: &IUIAutomation, root: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+        let Ok(c) = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &int(UIA_MenuControlTypeId.0)) else { return vec![] };
+        root.FindAll(TreeScope_Descendants, &c).map(|x| arr(&x)).unwrap_or_default()
+    }
+
+    /// Expands `e` and waits (up to ~0.6 s) for the menu it opens: one that was not open before.
+    unsafe fn expand_to_menu(a: &IUIAutomation, root: &IUIAutomationElement, e: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+        let before = open_menus(a, root);
+        e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).ok()?.Expand().ok()?;
+        for _ in 0..24 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let new = open_menus(a, root).into_iter().find(|m| !before.iter().any(|b| a.CompareElements(m, b).is_ok_and(|s| s.as_bool())));
+            if new.is_some() {
+                return new;
+            }
+        }
+        None
+    }
+
+    /// The entries of an open menu: its items, and whether a separator comes before each.
+    unsafe fn entries(a: &IUIAutomation, menu: &IUIAutomationElement) -> Vec<(IUIAutomationElement, bool)> {
+        let (Ok(ci), Ok(cs)) = (a.CreatePropertyCondition(UIA_ControlTypePropertyId, &int(UIA_MenuItemControlTypeId.0)), a.CreatePropertyCondition(UIA_ControlTypePropertyId, &int(UIA_SeparatorControlTypeId.0))) else { return vec![] };
+        let Ok(c) = a.CreateOrCondition(&ci, &cs) else { return vec![] };
+        let mut out = vec![];
+        let mut sep = false;
+        for e in menu.FindAll(TreeScope_Children, &c).map(|x| arr(&x)).unwrap_or_default() {
+            if e.CurrentControlType().is_ok_and(|t| t == UIA_SeparatorControlTypeId) {
+                sep = !out.is_empty();
+            } else if e.CurrentName().is_ok_and(|s| !s.is_empty()) {
+                // the menu bar lists these: the same positions are used to find an item again
+                out.push((e, sep));
+                sep = false;
+            }
+        }
+        out
+    }
+
+    /// Opens the app's menus along `path` (a menu bar item, then submenu items) and returns the menu bar item (to close
+    /// it all again) and the last menu opened.
+    unsafe fn open_path(w: isize, path: &[usize]) -> Option<(IUIAutomation, IUIAutomationElement, IUIAutomationElement)> {
+        let a: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = a.ElementFromHandle(WHWND(w as *mut _)).ok()?;
+        let (all, _) = items(w).ok()?;
+        let top = all.GetElement(*path.first()? as i32).ok()?;
+        let mut menu = expand_to_menu(&a, &root, &top);
+        for &k in &path[1..] {
+            let next = menu.as_ref().and_then(|m| entries(&a, m).into_iter().nth(k)).and_then(|(e, _)| expand_to_menu(&a, &root, &e));
+            menu = next;
+            if menu.is_none() {
+                break;
+            }
+        }
+        match menu {
+            Some(m) => Some((a, top, m)),
+            None => {
+                close(&top);
+                None
+            }
+        }
+    }
+
+    unsafe fn close(top: &IUIAutomationElement) {
+        if let Ok(p) = top.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+            let _ = p.Collapse();
+        }
+    }
+
+    /// The items of the app's menu at `path`, read while it is open for an instant.
+    pub unsafe fn read(w: isize, path: &[usize]) -> Option<Vec<Item>> {
+        let (a, top, menu) = open_path(w, path)?;
+        let items = entries(&a, &menu)
+            .into_iter()
+            .map(|(e, sep)| Item {
+                name: e.CurrentName().map(|s| s.to_string()).unwrap_or_default(),
+                on: e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).and_then(|p| p.CurrentToggleState()).is_ok_and(|s| s == ToggleState_On),
+                off: !e.CurrentIsEnabled().is_ok_and(|b| b.as_bool()),
+                sub: e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok(),
+                sep,
+            })
+            .collect();
+        close(&top);
+        Some(items)
+    }
+
+    /// Runs the app's own item at `path` (the last index is the item in the menu the rest leads to).
+    pub unsafe fn invoke(w: isize, path: &[usize]) {
+        let Some((&k, menu_path)) = path.split_last() else { return };
+        let Some((a, top, menu)) = open_path(w, menu_path) else { return };
+        if let Some((e, _)) = entries(&a, &menu).into_iter().nth(k) {
+            if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                let _ = p.Toggle();
+                close(&top); // a toggled item leaves its menu open
+            } else if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                let _ = p.Invoke(); // the app closes its menu itself
+            } else {
+                close(&top);
+            }
+        } else {
+            close(&top);
+        }
     }
 
     pub unsafe fn names(w: isize) -> Option<Vec<String>> {
