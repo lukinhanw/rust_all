@@ -223,7 +223,7 @@ unsafe fn paint(hwnd: HWND) {
     glow(dc, GEAR, hot == GEAR, gr, bg, pal().hover, sc(8));
     SelectObject(dc, f_glyph);
     text(dc, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.6) }, DT_CENTER);
-    // then the app's menus, like macOS: its name in bold (its own menu), its real menus, Window; the window title after
+    // then the app's menus, like macOS: its name in bold (its own menu), its real menus, Window
     let (name, title, fw) = front();
     let mut x = gr.right + sc(4);
     let room = l.x0 - sc(24);
@@ -250,10 +250,7 @@ unsafe fn paint(hwnd: HWND) {
         x = r.right;
     }
     TITLES.set((if fw.is_null() { vec![] } else { drawn }, fw, name));
-    if !title.is_empty() && x + sc(18) < room {
-        SelectObject(dc, f_txt);
-        text(dc, &title, RECT { left: x + sc(18), top, right: room, bottom: bot }, mix(pal().dim, pal().text, 0.3), DT_LEFT);
-    }
+    let _ = title; // the window title (the open file's name) is not shown: the app's name and its menus are enough
 
     // right: search and Task View, then the tray and system group, the power buttons and the clock (the bar's own drawing)
     SelectObject(dc, f_glyph);

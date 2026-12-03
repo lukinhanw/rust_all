@@ -13,7 +13,11 @@ pub enum Title {
     Win32(HMENU, i32), // a classic menu bar's top-level item (the bar, its index)
     Uia(usize),       // the n-th item of the app's UI Automation menu bar
     Window,           // the Window menu
+    Size,             // the window sizes menu
 }
+
+/// The sizes the Size menu offers (logical px, scaled like the rest of the screen), centred in the work area.
+const SIZES: [(i32, i32); 6] = [(800, 600), (1024, 768), (1280, 800), (1440, 900), (1600, 1000), (1920, 1080)];
 
 thread_local! {
     static UIA: RefCell<HashMap<isize, (u64, Vec<String>)>> = RefCell::new(HashMap::new()); // window -> (when read, menu names)
@@ -56,7 +60,53 @@ pub unsafe fn titles(w: HWND, mb: HWND) -> Vec<(String, Title)> {
         v.extend(names.into_iter().enumerate().map(|(i, s)| (s, Title::Uia(i))));
     }
     v.push((t!("Окно", "Window", ja: "ウィンドウ", pt: "Janela", zh: "窗口").to_string(), Title::Window));
+    if GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME != 0 {
+        v.push((t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小").to_string(), Title::Size)); // resizable windows only
+    }
     v
+}
+
+/// The Size menu: a few ready sizes, the window centred in its monitor's work area at the one picked (the current one
+/// ticked).
+unsafe fn size_menu(w: HWND, cx: i32) {
+    let f = crate::frame(w);
+    let (fw, fh) = (f.right - f.left, f.bottom - f.top);
+    let roomy = |&(sw, sh): &(i32, i32)| (sc(sw), sc(sh));
+    let items = SIZES
+        .iter()
+        .map(|s| {
+            let (pw, ph) = roomy(s);
+            fly::MItem::new(format!("{} × {}", s.0, s.1)).on(IsZoomed(w) == 0 && (pw - fw).abs() <= 2 && (ph - fh).abs() <= 2)
+        })
+        .collect();
+    fly::menu(cx, None, items, move |i| unsafe {
+        if let Some(s) = SIZES.get(i) {
+            let (pw, ph) = roomy(s);
+            resize_centred(w, pw, ph);
+        }
+    });
+}
+
+/// Puts `w` (restored first if maximized) at a visible size of `pw` x `ph` px, centred in its monitor's work area and
+/// never larger than it.
+unsafe fn resize_centred(w: HWND, pw: i32, ph: i32) {
+    if IsZoomed(w) != 0 || IsIconic(w) != 0 {
+        ShowWindow(w, SW_RESTORE);
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return;
+    }
+    let a = mi.rcWork;
+    let (vw, vh) = (pw.min(a.right - a.left), ph.min(a.bottom - a.top));
+    let (x, y) = (a.left + (a.right - a.left - vw) / 2, a.top + (a.bottom - a.top - vh) / 2);
+    // the window is larger than what shows by its invisible resize borders
+    let (mut r, f) = (zeroed::<RECT>(), crate::frame(w));
+    GetWindowRect(w, &mut r);
+    let (l, t, rr, b) = (f.left - r.left, f.top - r.top, r.right - f.right, r.bottom - f.bottom);
+    SetWindowPos(w, null_mut(), x - l, y - t, vw + l + rr, vh + t + b, SWP_NOZORDER | SWP_NOACTIVATE);
+    force_fg(w);
 }
 
 /// (label, accelerator) of a menu item: "&Abrir...\tCtrl+O" -> ("Abrir...", "Ctrl+O").
@@ -125,6 +175,7 @@ pub unsafe fn open(t: Title, w: HWND, name: &str, left: i32) {
     match t {
         Title::App => app_menu(w, name, cx),
         Title::Window => window_menu(w, cx),
+        Title::Size => size_menu(w, cx),
         Title::Win32(m, i) => win32_menu(w, GetSubMenu(m, i), i as usize, cx),
         Title::Uia(i) => uia_menu(w as isize, vec![i], cx),
     }

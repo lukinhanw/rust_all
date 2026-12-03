@@ -1,5 +1,5 @@
 ﻿//! The look of the file manager window, like macOS's Finder in the palette of topbar: the floating left pane with the window
-//! buttons, the toolbar (back / forward, the folder's name, view, file commands, search), the tabs, the path and status
+//! buttons and search box, the toolbar (back / forward, the folder's name, view, file commands, address, new tab), the tabs, the path and status
 //! bars are painted by hand (double buffered, eased hover, click flash); the file list is the native list themed with
 //! taller, striped rows. Everything is scaled by the system DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -26,9 +26,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 const NONE: i32 = -1;
 const BACK: i32 = 1;
 const FWD: i32 = 2;
-const SEARCH: i32 = 5;
+const NEWTAB: i32 = 5; // the toolbar's new tab button
 const VIEW: i32 = 6;
 const PLUS: i32 = 7;
+const ADDR: i32 = 8; // the toolbar's address button: type a path
+const COPY: i32 = 9; // in the pill while a path is typed: copy the folder's path
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
@@ -41,7 +43,17 @@ thread_local! {
 }
 
 /// The list shows search hits for `q` (None: a folder again); the toolbar says so instead of the folder's name.
-pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
+pub fn set_search(q: Option<String>) {
+    if q.is_none() {
+        // a folder again: the pane's search box empties (unless it is being typed in)
+        let s = NAVSEARCH.get() as HWND;
+        if !s.is_null() && unsafe { GetFocus() } != s { unsafe { SetWindowTextW(s, w("").as_ptr()) }; }
+    }
+    SEARCHING.set(q);
+}
+
+/// The list shows search hits.
+pub fn searching() -> bool { SEARCHING.with_borrow(|s| s.is_some()) }
 
 /// Folder of the part `i` of the path bar.
 pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
@@ -68,6 +80,28 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
+    static COPIED: Cell<u64> = const { Cell::new(0) }; // when the folder's path was last copied (the copy button ticks)
+    static NAVSEARCH: Cell<isize> = const { Cell::new(0) }; // the pane's search box (an edit)
+    static SBRUSH: Cell<(u32, isize)> = const { Cell::new((u32::MAX, 0)) }; // its background: (colour, brush)
+}
+
+/// Puts `s` on the clipboard as text.
+unsafe fn copy_text(owner: HWND, s: &str) -> bool {
+    use windows::Win32::{Foundation::{HANDLE, HWND as WHWND}, System::{DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData}, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}}};
+    let v = w(s);
+    if OpenClipboard(Some(WHWND(owner as _))).is_err() { return false; }
+    let ok = (|| {
+        EmptyClipboard().ok()?;
+        let hg = GlobalAlloc(GMEM_MOVEABLE, v.len() * 2).ok()?;
+        let p = GlobalLock(hg) as *mut u16;
+        if p.is_null() { return None; }
+        ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+        let _ = GlobalUnlock(hg);
+        SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(hg.0))).ok()
+    })()
+    .is_some();
+    let _ = CloseClipboard();
+    ok
 }
 
 /// The primary monitor's real scale, not the system DPI: that one is fixed at sign-in and stayed 125% after a 100%
@@ -463,12 +497,13 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 //
-// Like macOS's Finder: the left pane is a floating rounded panel the whole height of the window; on the right one toolbar
-// row (back / forward, the folder's name, view, the file commands, search, and Windows' minimize / maximize / close at
-// its right end), the tabs under it only while there are two or more, the list, and at the bottom the path bar and the
-// item count. The window has no title bar: the toolbar row and the top of the pane move it.
+// Like macOS's Finder: the left pane is a floating rounded panel the whole height of the window, its search box on top;
+// on the right one toolbar row (back / forward, the folder's name, view, the file commands, address, new tab, and
+// Windows' minimize / maximize / close at its right end), the tabs under it only while there are two or more, the list,
+// and at the bottom the path bar and the item count. The window has no title bar: the toolbar row and the top of the pane
+// move it.
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, pill: RECT, search: RECT, view: RECT, cmds: Vec<RECT>, caps: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, pill: RECT, newtab: RECT, addr: RECT, copy: RECT, view: RECT, cmds: Vec<RECT>, caps: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
@@ -488,12 +523,14 @@ fn layout(cw: i32, n: usize) -> Layout {
     let x0 = sc(14);
     let back = rc(x0, by0, x0 + bs, by1);
     let fwd = rc(back.right, by0, back.right + bs, by1);
-    let search = rc(caps[0].left - sc(12) - bs, by0, caps[0].left - sc(12), by1);
+    let newtab = rc(caps[0].left - sc(12) - bs, by0, caps[0].left - sc(12), by1);
+    let addr = rc(newtab.left - sc(8) - bs, by0, newtab.left - sc(8), by1);
     // the file commands in one pill (only while the folder name keeps a usable width), the view button before them
-    let cmds: Vec<RECT> = if cw >= sc(700) { (0..5).map(|i| { let r = search.left - sc(10) - (5 - i) * sc(32); rc(r, by0, r + sc(32), by1) }).collect() } else { vec![] };
-    let vr = cmds.first().map_or(search.left - sc(10), |c| c.left - sc(10));
+    let cmds: Vec<RECT> = if cw >= sc(740) { (0..5).map(|i| { let r = addr.left - sc(10) - (5 - i) * sc(32); rc(r, by0, r + sc(32), by1) }).collect() } else { vec![] };
+    let vr = cmds.first().map_or(addr.left - sc(10), |c| c.left - sc(10));
     let view = rc(vr - bs, by0, vr, by1);
     let pill = rc(fwd.right + sc(14), by0, view.left - sc(12), by1);
+    let copy = rc(pill.right - sc(34), pill.top + sc(3), pill.right - sc(4), pill.bottom - sc(3)); // only while typing a path
     // tabs: an even row under the toolbar, like Finder's tab bar, "+" at its right end
     let (ty0, ty1) = (sc(TOOL_H) + sc(3), sc(TOOL_H) + sc(TABS_H) - sc(5));
     let (tabs, close, plus) = if n > 1 {
@@ -506,7 +543,13 @@ fn layout(cw: i32, n: usize) -> Layout {
     } else {
         (vec![], vec![], rc(0, 0, 0, 0))
     };
-    Layout { tabs, close, plus, back, fwd, pill, search, view, cmds, caps }
+    Layout { tabs, close, plus, back, fwd, pill, newtab, addr, copy, view, cmds, caps }
+}
+
+/// A path is being typed in the toolbar's pill.
+fn editing() -> bool {
+    let e = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+    !e.is_null() && unsafe { GetFocus() } == e
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -549,7 +592,8 @@ fn hit(l: &Layout, x: i32, y: i32) -> i32 {
     for (i, c) in l.caps.iter().enumerate() { if inside(c, x, y) { return CAP + i as i32; } }
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (SEARCH, &l.search), (VIEW, &l.view), (PLUS, &l.plus)] {
+    if editing() && inside(&l.copy, x, y) { return COPY; }
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (NEWTAB, &l.newtab), (ADDR, &l.addr), (VIEW, &l.view), (PLUS, &l.plus)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) { return CMD + i as i32; } }
@@ -567,7 +611,7 @@ pub fn place_edit(chrome: HWND) {
         GetClientRect(chrome, &mut r);
         let p = layout(r.right, 1).pill;
         let eh = sc(20);
-        MoveWindow(edit, p.left + sc(36), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(36) - sc(14)).max(0), eh, 1);
+        MoveWindow(edit, p.left + sc(36), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(36) - sc(42)).max(0), eh, 1); // the copy button at the right end
         if GetFocus() != edit { ShowWindow(edit, SW_HIDE); }
     }
 }
@@ -718,6 +762,10 @@ unsafe fn paint_chrome(hwnd: HWND) {
         fill(dc, grow(&l.pill, -1), pill(), l.pill.bottom - l.pill.top - 2);
         SelectObject(dc, f_glyph);
         text(dc, if searching.is_some() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(8), l.pill.top, l.pill.left + sc(34), l.pill.bottom), pal().accent, DT_CENTER);
+        // copy the folder's path (a tick for a moment once copied)
+        let copied = now().saturating_sub(COPIED.get()) < 1200;
+        glow(dc, COPY, l.copy, pill(), pal().hover, l.copy.bottom - l.copy.top, hot == COPY);
+        text(dc, if copied { "\u{E73E}" } else { "\u{E8C8}" }, l.copy, if copied { pal().accent } else { mix(pal().dim, pal().text, 0.75) }, DT_CENTER);
     } else {
         hv(2000, false);
         let name = match &searching {
@@ -732,7 +780,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     }
     TITLE_R.set(title_r);
 
-    // view, the file commands (cut, copy, paste, rename, delete) in one pill, search
+    // view, the file commands (cut, copy, paste, rename, delete) in one pill, address, new tab
     SelectObject(dc, f_glyph);
     fill(dc, l.view, btn_bg(), l.view.bottom - l.view.top);
     glow(dc, VIEW, grow(&l.view, -sc(3)), btn_bg(), pal().hover, l.view.bottom - l.view.top, hot == VIEW);
@@ -744,9 +792,11 @@ unsafe fn paint_chrome(hwnd: HWND) {
         glow(dc, CMD + i as i32, grow(r, -sc(3)), btn_bg(), pal().hover, r.bottom - r.top, hot == CMD + i as i32);
         text(dc, CMD_GLYPHS[i], *r, mix(pal().dim, pal().text, 0.75), DT_CENTER);
     }
-    fill(dc, l.search, btn_bg(), l.search.bottom - l.search.top);
-    glow(dc, SEARCH, grow(&l.search, -sc(3)), btn_bg(), pal().hover, l.search.bottom - l.search.top, hot == SEARCH);
-    text(dc, "\u{E721}", l.search, pal().text, DT_CENTER);
+    for (k, r, g) in [(ADDR, l.addr, "\u{E71B}"), (NEWTAB, l.newtab, "\u{E710}")] {
+        fill(dc, r, btn_bg(), r.bottom - r.top);
+        glow(dc, k, grow(&r, -sc(3)), btn_bg(), pal().hover, r.bottom - r.top, hot == k);
+        text(dc, g, r, pal().text, DT_CENTER);
+    }
 
     // tabs (two or more): an even row like Finder's tab bar; the active one lighter, its close button on the left
     if !l.tabs.is_empty() {
@@ -912,6 +962,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_ERASEBKGND => return 1,
         WM_SIZE => { place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the toolbar and the tabs re-flow: repaint it all
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_TIMER if wp == 5 => { KillTimer(h, 5); InvalidateRect(h, ptr::null(), 0); } // the copied tick goes
         WM_NCHITTEST => {
             // the top edge and the empty parts of the toolbar row belong to the window (resize / move: see nc_hit)
             let mut pt = POINT { x, y };
@@ -954,8 +1005,26 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
             if (CAP..CAP + 3).contains(&k) { return 0; } // acts on release (WM_LBUTTONUP)
+            match k {
+                ADDR => {
+                    // type a path: the box with the whole path selected (Ctrl+C copies it too)
+                    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+                    SetFocus(edit);
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                    return 0;
+                }
+                COPY => {
+                    let dir = ST.with(|c| c.try_borrow().map(|s| s.dir.to_string_lossy().into_owned()).unwrap_or_default());
+                    if !dir.is_empty() && copy_text(h, &dir) {
+                        COPIED.set(now());
+                        SetTimer(h, 5, 1300, None);
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), SEARCH => (9, 0), VIEW => (8, 0), PLUS => (3, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), VIEW => (8, 0), PLUS | NEWTAB => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
@@ -1069,6 +1138,39 @@ pub fn nav_init(h: HWND) {
     NAV.with_borrow_mut(|n| *n = v);
 }
 
+/// The pane's search box: an always open field over Favorites, in the panel's empty top. Enter searches the open folder
+/// (the same search as Ctrl+F), Esc empties it and goes back to the folder.
+pub fn nav_search_init(nav: HWND) {
+    unsafe {
+        let e = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, nav, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+        SendMessageW(e, WM_SETFONT, font(13, 400, ui_face()) as usize, 1);
+        SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, 1, w(t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索")).as_ptr() as isize);
+        SetWindowSubclass(e, Some(search_sub), 1, 0);
+        NAVSEARCH.set(e as isize);
+    }
+}
+
+pub fn nav_search() -> HWND { NAVSEARCH.get() as HWND }
+
+/// The search box's frame in the pane (client coordinates of a pane `nw` wide).
+fn search_box(nw: i32) -> RECT {
+    let (l, r) = (sc(NAV_M) + sc(8), nw - sc(NAV_M) / 2 - sc(8));
+    rc(l, sc(15), r, sc(15) + sc(30))
+}
+
+/// The search box's surface, a shade off the panel.
+fn sbox_bg() -> u32 { mix(panel_bg(), pal().text, if winrust_common::style::style().light() { 0.06 } else { 0.08 }) }
+
+/// Search box subclass: Enter / Esc go to the main window (WM_GO with lp 1), Ctrl+Backspace deletes a word.
+unsafe extern "system" fn search_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if matches!(wp, 13 | 27) && matches!(m, WM_KEYDOWN | WM_CHAR) {
+        if m == WM_KEYDOWN { PostMessageW(GetAncestor(h, GA_ROOT), WM_GO, wp, 1); }
+        return 0; // WM_CHAR swallowed so there is no beep
+    }
+    if m == WM_CHAR && wp == 0x7F { delete_word(h); return 0; }
+    DefSubclassProc(h, m, wp, lp)
+}
+
 pub fn nav_path(i: usize) -> Option<PathBuf> {
     NAV.with_borrow(|n| n.get(i).map(|x| x.path.clone()).filter(|p| !p.as_os_str().is_empty()))
 }
@@ -1089,6 +1191,13 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let (top, status) = (chrome_h(n), sc(STATUS_H));
     let h = (ch - top - status).max(0);
     MoveWindow(nav, 0, 0, nw, ch, 1);
+    let s = NAVSEARCH.get() as HWND;
+    if !s.is_null() {
+        let b = search_box(nw);
+        let eh = sc(18);
+        MoveWindow(s, b.left + sc(30), (b.top + b.bottom - eh) / 2, (b.right - sc(10) - b.left - sc(30)).max(0), eh, 1);
+        ShowWindow(s, if on { SW_SHOW } else { SW_HIDE });
+    }
     MoveWindow(chrome, nw, 0, cw - nw, top, 1);
     MoveWindow(list, nw, top, cw - nw, h, 1);
     fit_columns(list);
@@ -1132,6 +1241,14 @@ unsafe fn paint_nav(hwnd: HWND) {
     let hot = NAVHOT.get();
     let (f_txt, f_head, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(11, 600, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT, font(10, 400, ui_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
+    // the search box on top: a rounded field, its edge turns to the accent while typed in
+    let sb = search_box(cr.right);
+    let sf = hv(7000, !NAVSEARCH.get().eq(&0) && GetFocus() == NAVSEARCH.get() as HWND);
+    fill(dc, sb, mix(mix(pb, pal().text, 0.14), pal().accent, sf), sb.bottom - sb.top);
+    fill(dc, grow(&sb, -1), sbox_bg(), sb.bottom - sb.top - 2);
+    SelectObject(dc, f_glyph);
+    text(dc, "\u{E721}", rc(sb.left + sc(6), sb.top, sb.left + sc(30), sb.bottom), mix(pal().dim, pal().accent, sf), DT_CENTER);
+    SelectObject(dc, f_txt);
     // where we are = the deepest item that contains the current folder
     let cur = ST.with(|c| c.try_borrow().ok().map(|s| s.dir.to_string_lossy().to_lowercase())).unwrap_or_default();
     // the panel clips its rows (a long list must not draw over its rounded bottom)
@@ -1193,8 +1310,22 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             // the top of the pane, beside the toolbar, moves the window like it
             let mut pt = POINT { x, y };
             ScreenToClient(h, &mut pt);
-            if pt.y < sc(TOOL_H) { return HTTRANSPARENT as LRESULT; }
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            if pt.y < sc(TOOL_H) && !inside(&search_box(cr.right), pt.x, pt.y) { return HTTRANSPARENT as LRESULT; }
             return HTCLIENT as LRESULT;
+        }
+        WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => { InvalidateRect(h, ptr::null(), 0); } // the search box got / lost focus
+        WM_CTLCOLOREDIT => {
+            let (dc, c) = (wp as HDC, sbox_bg());
+            SetTextColor(dc, pal().text);
+            SetBkColor(dc, c);
+            let (old_c, old_b) = SBRUSH.get();
+            if old_c != c || old_b == 0 {
+                if old_b != 0 { DeleteObject(old_b as _); }
+                SBRUSH.set((c, CreateSolidBrush(c) as isize));
+            }
+            return SBRUSH.get().1;
         }
         WM_MOUSEMOVE => {
             let k = nav_hit(y).map_or(-1, |i| i as i32);
@@ -1204,6 +1335,9 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
         WM_LBUTTONDOWN => {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            if inside(&search_box(cr.right), x, y) { SetFocus(NAVSEARCH.get() as HWND); return 0; } // its frame and glyph too
             if let Some(i) = nav_hit(y) {
                 PRESS.set((5000 + i as i32, now()));
                 InvalidateRect(h, ptr::null(), 0);

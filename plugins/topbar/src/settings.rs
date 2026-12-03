@@ -116,6 +116,10 @@ pub(crate) unsafe fn bar_page() {
         fly::MItem::new(t!("Слабое", "Small", ja: "小", pt: "Pequena", zh: "小")).on(crate::mag::level() == 1),
         fly::MItem::new(t!("Среднее", "Medium", ja: "中", pt: "Média", zh: "中")).on(crate::mag::level() == 2),
         fly::MItem::new(t!("Сильное", "Large", ja: "大", pt: "Grande", zh: "大")).on(crate::mag::level() == 3),
+        fly::MItem::head(t!("Размер значков дока", "Dock icon size", ja: "ドックのアイコンサイズ", pt: "Tamanho dos ícones do dock", zh: "停靠栏图标大小")),
+        fly::MItem::new(t!("Меньше", "Smaller", ja: "小さく", pt: "Menor", zh: "较小")).on(crate::dock_icons() == 0),
+        fly::MItem::new(t!("Стандартный", "Default", ja: "標準", pt: "Padrão", zh: "默认")).on(crate::dock_icons() == 1),
+        fly::MItem::new(t!("Больше", "Larger", ja: "大きく", pt: "Maior", zh: "较大")).on(crate::dock_icons() == 2),
     ];
     gear_page("\u{E8A1}", t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), t!("Где она, какого размера и как себя ведёт", "Where it sits, its size and behavior", ja: "配置場所、サイズ、動作", pt: "Onde fica, seu tamanho e comportamento", zh: "其位置、大小和行为"), items, move |i| {
         match i {
@@ -127,6 +131,7 @@ pub(crate) unsafe fn bar_page() {
             13 => crate::set_stick(!crate::stick()),
             14 => crate::roundmax::set_on(!crate::roundmax::on()),
             16..=19 => crate::mag::set_level((i - 16) as u8), // the dock window resizes for the room the icons need
+            21..=23 => crate::set_dock_icons((i - 21) as u8), // a new size: the icons load again at it (cached per size)
             _ => return style_menu(),
         }
         relook(i != 12 && i != 13 && i != 14);

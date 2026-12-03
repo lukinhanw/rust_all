@@ -1081,7 +1081,28 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
 /// Size app icons are drawn at (24 logical px, like the Windows 11 taskbar). Icons are loaded at exactly this size:
 /// a 32 px icon stretched by DrawIconEx comes out jagged.
 fn icon_px() -> i32 {
-    sc(24)
+    if dock() { (sc(24) as f32 * dock_scale()).round() as i32 } else { sc(24) }
+}
+
+static DOCK_ICONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF); // 0xFF: not read yet
+
+fn dock_icons_file() -> PathBuf {
+    appdata_file("topbar-dock-icons.txt")
+}
+/// The dock's icon size chosen in the bar settings: 0 smaller, 1 default, 2 larger.
+pub(crate) fn dock_icons() -> u8 {
+    if DOCK_ICONS.load(Relaxed) == 0xFF {
+        DOCK_ICONS.store(std::fs::read_to_string(dock_icons_file()).ok().and_then(|s| s.trim().parse().ok()).filter(|&v: &u8| v < 3).unwrap_or(1), Relaxed);
+    }
+    DOCK_ICONS.load(Relaxed)
+}
+pub(crate) fn set_dock_icons(v: u8) {
+    DOCK_ICONS.store(v.min(2), Relaxed);
+    let _ = std::fs::write(dock_icons_file(), v.min(2).to_string());
+}
+/// How much the dock's icons are scaled by that choice (the dock itself keeps its size).
+fn dock_scale() -> f32 {
+    [0.85, 1.0, 1.35][dock_icons() as usize]
 }
 
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the

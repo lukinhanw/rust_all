@@ -1165,8 +1165,14 @@ fn toggle_view(h: HWND) {
     reload(h);
 }
 
-/// Address box in search mode ("? terms").
+/// The pane's search box (the address box in search mode, "? terms", while the pane is hidden).
 fn search_focus() {
+    let s = ui::nav_search();
+    if !s.is_null() && unsafe { IsWindowVisible(s) } != 0 {
+        unsafe { SetFocus(s) };
+        put(s, EM_SETSEL, 0, -1);
+        return;
+    }
     let edit = ST.with_borrow(|st| st.edit);
     unsafe {
         SetWindowTextW(edit, w("? ").as_ptr());
@@ -2101,7 +2107,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ui::dark_title(h);
                     // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
                     tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
-                    ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
+                    let nav = CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+                    ui::nav_init(nav);
+                    ui::nav_search_init(nav);
                     edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, tab, 0 as _, inst, ptr::null());
                     put(edit, WM_SETFONT, ui::font(14, 400, ui::ui_face()) as usize, 1);
                     EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
@@ -2494,6 +2502,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
                 }
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+                0
+            }
+            WM_GO if lp == 1 => {
+                // the pane's search box: Enter searches the open folder, Esc empties it and shows the folder again
+                let (s, list) = (ui::nav_search(), ST.with_borrow(|st| st.list));
+                let mut buf = vec![0u16; GetWindowTextLengthW(s) as usize + 1];
+                let n = GetWindowTextW(s, buf.as_mut_ptr(), buf.len() as i32) as usize;
+                let q = String::from_utf16_lossy(&buf[..n]);
+                if wp == 13 && !q.trim().is_empty() {
+                    search(h, q.trim());
+                } else if wp == 27 {
+                    SetWindowTextW(s, w("").as_ptr());
+                    if ui::searching() { reload(h); }
+                }
+                SetFocus(list);
                 0
             }
             WM_GO => {
