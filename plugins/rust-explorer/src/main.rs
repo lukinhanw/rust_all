@@ -1529,18 +1529,40 @@ mod sh {
     }
 
     /// Makes `exe` the app for the type `ext` (".xyz"), for this user: HKCU\Software\Classes\.xyz -> WinRust.xyz, whose open
-    /// command runs the exe. Only for types with no app: a type someone chose an app for has a UserChoice key, which Windows
-    /// guards with a hash and which wins over this.
+    /// command runs the exe. Only for types with no working app. Such a type can still have a UserChoice key left over,
+    /// pointing at an app that is gone (a store app the debloat removed): it would win over this (Windows guards it with a
+    /// hash, so it cannot be rewritten), so it is deleted, which the user may do.
     fn set_default(ext: &str, exe: &str) {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW};
+        let wz = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let set = |key: &str, val: &str| {
-            let (k, v): (Vec<u16>, Vec<u16>) = (key.encode_utf16().chain([0]).collect(), val.encode_utf16().chain([0]).collect());
+            let (k, v) = (wz(key), wz(val));
             unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), std::ptr::null(), REG_SZ, v.as_ptr() as _, (v.len() * 2) as u32) };
         };
         let prog = format!("WinRust{ext}");
         set(&format!(r"Software\Classes\{prog}\shell\open\command"), &format!("\"{exe}\" \"%1\""));
         set(&format!(r"Software\Classes\{ext}"), &prog);
+        for k in ["UserChoice", "UserChoiceLatest"] {
+            let key = wz(&format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\{k}"));
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+        }
         unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+
+    /// The command "Always open with" saved for the type `ext` (HKCU\Software\Classes\WinRust.xyz), if any.
+    fn our_default(ext: &str) -> Option<String> {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+        let key: Vec<u16> = format!(r"Software\Classes\WinRust{ext}\shell\open\command").encode_utf16().chain([0]).collect();
+        let (mut buf, mut n) = ([0u16; 1024], 2048u32);
+        let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), std::ptr::null(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as _, &mut n) } == 0;
+        let s = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]);
+        (ok && !s.is_empty()).then_some(s)
+    }
+
+    /// The exe of a saved command (`"C:\x\app.exe" "%1"`), when it still exists.
+    fn command_exe(cmd: &str) -> Option<String> {
+        let exe = cmd.strip_prefix('"').and_then(|r| r.split('"').next())?;
+        std::path::Path::new(exe).is_file().then(|| exe.to_string())
     }
 
     /// "Open with": every app registered for the file's type, then "Browse..." for any program. The chosen app opens the
@@ -1620,6 +1642,11 @@ mod sh {
     /// type has an app, so the caller opens it as usual.
     pub fn open_unassociated(h: *mut c_void, path: &std::path::Path) -> bool {
         if !no_app(path) { return false; }
+        // "Always open with" was chosen for this type, but Windows still finds no app (a leftover UserChoice it would not
+        // let go of): the chosen app opens it all the same
+        if let Some(exe) = our_default(&ext_of(path)).as_deref().and_then(command_exe) {
+            if std::process::Command::new(exe).arg(path).spawn().is_ok() { return true; }
+        }
         let mut pt = POINT::default();
         unsafe { let _ = GetCursorPos(&mut pt); }
         let _ = open_with(HWND(h), path, pt, true);
