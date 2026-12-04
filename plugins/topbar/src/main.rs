@@ -2402,13 +2402,8 @@ unsafe fn paint(hwnd: HWND) {
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
             if dock() {
-                // hover: a lit, translucent highlight like macOS's (stronger on the light glass); the app in front gets no
-                // box, only the mark under it
-                let hov = if DOCK_LIGHT.get() { 0.42 } else { 0.10 };
-                let k = hov * th + 0.15 * tp;
-                if k > 0.005 {
-                    fill_a(dc, r, rgb(255, 255, 255), (sc(10) as f32 * s) as i32, (k.min(1.0) * 255.0) as u8);
-                }
+                // no box behind the icon, like macOS's dock: hover lifts and grows the icon, a click squeezes it, the app in
+                // front has only the mark under it
             } else if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }

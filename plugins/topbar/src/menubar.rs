@@ -218,7 +218,7 @@ unsafe fn paint(hwnd: HWND) {
     let (top, bot) = (sc(3), h - sc(3));
     let mid = (top + bot) / 2;
 
-    // left: the gear (the Style menu), then the app in front in bold and its window title
+    // left: the gear (the Style menu), the window sizes icon, then the app in front in bold and its menus
     let gr = RECT { left: sc(GEAR_X.0), top, right: sc(GEAR_X.0 + GEAR_X.1), bottom: bot };
     glow(dc, GEAR, hot == GEAR, gr, bg, pal().hover, sc(8));
     SelectObject(dc, f_glyph);
@@ -232,6 +232,15 @@ unsafe fn paint(hwnd: HWND) {
         list.push((String::new(), appmenu::Title::App)); // the desktop: its name only
     }
     let mut drawn = vec![];
+    // the window sizes menu: an icon right after the gear, not a title among the app's menus
+    if let Some((_, t)) = list.iter().position(|(_, t)| matches!(t, appmenu::Title::Size)).map(|i| list.remove(i)) {
+        let sr = RECT { left: gr.right, top, right: gr.right + sc(GEAR_X.1), bottom: bot };
+        glow(dc, MENU0, hot == MENU0, sr, bg, pal().hover, sc(8));
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E740}", sr, if hot == MENU0 { pal().text } else { mix(pal().dim, pal().text, 0.6) }, DT_CENTER);
+        drawn.push((sr.left, sr.right, t));
+        x = sr.right + sc(4);
+    }
     for (i, (label, t)) in list.into_iter().enumerate() {
         let label = if i == 0 { name.clone() } else { label };
         SelectObject(dc, if i == 0 { f_bold } else { f_txt });
@@ -241,7 +250,7 @@ unsafe fn paint(hwnd: HWND) {
         if r.right - r.left < sc(30) {
             break; // no room left (a long app name or many menus)
         }
-        let key = MENU0 - i as i32;
+        let key = MENU0 - drawn.len() as i32;
         if !fw.is_null() {
             glow(dc, key, hot == key, r, bg, pal().hover, sc(8));
         }
