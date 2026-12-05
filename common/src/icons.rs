@@ -14,8 +14,20 @@ fn roots() -> impl Iterator<Item = PathBuf> {
     [("APPDATA", r"WinRust\icons"), ("ProgramData", r"WinRust\icons")].into_iter().filter_map(|(v, sub)| std::env::var_os(v).map(|p| PathBuf::from(p).join(sub)))
 }
 
+/// The macOS WhiteSur icon pack is active only in the Floating Dock style.
+pub fn enabled_for(s: crate::style::Style) -> bool {
+    s == crate::style::Style::Dock
+}
+
+pub fn enabled() -> bool {
+    enabled_for(crate::style::style())
+}
+
 /// The PNG for `name` of `kind` ("folders", "types", "apps"): the user's, else the pack's; None when neither has one.
 pub fn file(kind: &str, name: &str) -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
     let n = format!("{}.png", name.to_lowercase());
     roots().map(|r| r.join(kind).join(&n)).find(|p| p.is_file())
 }
@@ -27,6 +39,9 @@ thread_local! {
 /// The icon for `name` of `kind` at `px` x `px`, scaled with GDI+'s bicubic filter (cached; never destroyed). Null when
 /// there is none. GDI+ must be started.
 pub fn hicon(kind: &str, name: &str, px: i32) -> HICON {
+    if !enabled() {
+        return null_mut();
+    }
     let key = (kind.to_string(), name.to_lowercase(), px);
     if let Some(h) = CACHE.with_borrow(|c| c.get(&key).copied()) {
         return h as HICON;
@@ -105,5 +120,13 @@ mod tests {
         assert_eq!(pick("PDF", false, None), Some(("types", "pdf".into())));
         assert_eq!(pick("lnk", false, None), None);
         assert_eq!(pick("", false, None), None);
+    }
+
+    #[test]
+    fn pack_icons_only_in_dock_style() {
+        use crate::style::Style;
+        assert!(super::enabled_for(Style::Dock));
+        assert!(!super::enabled_for(Style::SuperWxp));
+        assert!(!super::enabled_for(Style::Normal));
     }
 }

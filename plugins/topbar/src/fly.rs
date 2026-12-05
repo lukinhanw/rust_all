@@ -36,6 +36,12 @@ enum Act {
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
+    WxpAll,     // Super WXP Start: toggle Pinned / All apps
+    WxpOpen(&'static str), // Super WXP Start: calendar, folders, run, control panel
+}
+
+fn wxp_start() -> bool {
+    style() == Style::SuperWxp
 }
 
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
@@ -118,6 +124,7 @@ thread_local! {
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
+    static WXP_ALL: Cell<bool> = const { Cell::new(false) }; // Super WXP Start: showing all apps instead of pinned
 }
 
 /// January..December in the UI language; Japanese and Chinese name the month by its number (see `month_title`).
@@ -377,8 +384,8 @@ fn filtered() -> Vec<usize> {
     let mut apps = APPS.lock().unwrap();
     if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
-        // nothing pinned yet: every app, A to Z, like Windows' "All apps" (an empty Start read as "no apps found", #72)
-        if pinned.is_empty() {
+        // nothing pinned yet (or Super WXP "All" clicked): every app, A to Z, like Windows' "All apps"
+        if pinned.is_empty() || (wxp_start() && WXP_ALL.get()) {
             return (0..apps.len()).collect();
         }
         // nothing typed: only what the user pinned (an app that is not a Start menu shortcut joins the list on demand)
@@ -627,7 +634,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
         Kind::Cal => (330, 340),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, 640),
+        Kind::Start => if wxp_start() { (wxp::WXP_START_W, wxp::WXP_START_H) } else { (560, 640) },
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -742,6 +749,35 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             menu_rows().0.into_iter().enumerate().filter(|(i, _)| !heads[*i]).map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
         Kind::Start => {
+            if wxp_start() {
+                let f = filtered();
+                let s = SCROLL.get();
+                let mut v: Vec<_> = (0..wxp::WXP_ROWS)
+                    .filter(|i| s + i < f.len())
+                    .map(|i| (r(10, 108 + 44 * i as i32, 238, 108 + 44 * (i as i32 + 1)), Act::App(s + i)))
+                    .collect();
+                if QUERY.with_borrow(|q| q.is_empty()) {
+                    v.push((r(172, 78, 238, 104), Act::WxpAll));
+                }
+                v.push((r(w - 48, 20, w - 20, 48), Act::Keyboard));
+                v.push((r(398, 170, w - 26, 196), Act::WxpOpen("calendar")));
+                for (idx, tag) in [(0i32, "documents"), (1, "downloads"), (2, "pictures")] {
+                    let tx = 270 + idx * 84;
+                    v.push((r(tx, 248, tx + 80, 320), Act::WxpOpen(tag)));
+                }
+                for (idx, tag) in [(0i32, "mypc"), (1, "desktop"), (2, "recycle")] {
+                    let tx = 270 + idx * 84;
+                    v.push((r(tx, 370, tx + 80, 442), Act::WxpOpen(tag)));
+                }
+                v.push((r(262, 462, w - 14, 502), Act::Settings("ms-settings:")));
+                v.push((r(262, 504, w - 14, 544), Act::WxpOpen("run")));
+                v.push((r(262, 546, w - 14, 586), Act::WxpOpen("control")));
+                v.push((r(16, h - 44, 50, h - 10), Act::Power(1)));
+                v.push((r(56, h - 44, 90, h - 10), Act::Power(2)));
+                v.push((r(246, h - 45, 376, h - 9), Act::Power(3)));
+                v.push((r(386, h - 45, 524, h - 9), Act::Power(0)));
+                return v;
+            }
             let f = filtered();
             let s = SCROLL.get();
             let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, 76 + 40 * i as i32, w - 12, 76 + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
@@ -973,6 +1009,7 @@ pub fn toggle(k: Kind) {
         NOTE.set(String::new());
         CONFIRM.set(-1);
         OVER.set(None);
+        WXP_ALL.set(false);
         let mut t: SYSTEMTIME = zeroed();
         GetLocalTime(&mut t);
         CAL.set((t.wYear as i32, t.wMonth as i32));
@@ -995,6 +1032,7 @@ pub fn toggle(k: Kind) {
         let (w, h) = (sc(size(k).0), sc(size(k).1));
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let x = if vert() { side_x(w) } else { match k {
+            Kind::Start if wxp_start() => sc(8),
             Kind::Start => (sw - w) / 2,
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
             _ => sw - w - sc(8),
@@ -1178,6 +1216,40 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             close();
         }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
+        Act::WxpAll => {
+            WXP_ALL.set(!WXP_ALL.get());
+            SCROLL.set(0);
+            SEL.set(0);
+        }
+        Act::WxpOpen(id) => match id {
+            "calendar" => toggle(Kind::Cal),
+            "run" => {
+                close();
+                crate::run::run_box();
+            }
+            "control" => {
+                close();
+                let _ = Command::new("control.exe").creation_flags(NO_WINDOW).spawn();
+            }
+            _ => {
+                close();
+                let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\".into());
+                let target = match id {
+                    "documents" => format!(r"{home}\Documents"),
+                    "downloads" => format!(r"{home}\Downloads"),
+                    "pictures" => format!(r"{home}\Pictures"),
+                    "desktop" => format!(r"{home}\Desktop"),
+                    "recycle" => "shell:RecycleBinFolder".to_string(),
+                    _ => "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(), // My PC
+                };
+                let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"));
+                if matches!(id, "documents" | "downloads" | "pictures" | "desktop") && rx.as_ref().is_some_and(|p| p.is_file()) {
+                    let _ = Command::new(rx.unwrap()).arg(&target).creation_flags(NO_WINDOW).spawn();
+                } else {
+                    open(&wide(&target));
+                }
+            }
+        }
         Act::CalPrev | Act::CalNext => {
             let (mut y, mut m) = CAL.get();
             m += if a == Act::CalNext { 1 } else { -1 };
@@ -1740,6 +1812,73 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..*rc }, if it.on { pal().accent } else { col }, DT_LEFT);
                 }
             });
+        }
+        Kind::Start if wxp_start() => {
+            wxp::paint_start_frame(dc, cr);
+            let q = QUERY.with_borrow(|q| q.clone());
+            let kb_hot = hot(Act::Keyboard);
+            wxp::paint_start_header(dc, w, &q, SELALL.get(), kb_hot, [f_txt, f_small, f_glyph, f_title]);
+            wxp::paint_start_left_head(
+                dc,
+                WXP_ALL.get(),
+                !q.is_empty(),
+                hot(Act::WxpAll),
+                r(172, 78, 238, 104),
+                f_semi,
+                f_small,
+            );
+
+            let f = filtered();
+            if f.is_empty() {
+                SelectObject(dc, f_txt);
+                let msg = if q.is_empty() {
+                    t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有")
+                } else {
+                    t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用")
+                };
+                text(dc, msg, r(16, 118, 236, 152), rgb(224, 240, 255), DT_LEFT);
+            }
+
+            let rs = rects(k);
+            let apps = APPS.lock().unwrap();
+            let mut hot_id: Option<&'static str> = None;
+            let mut hot_pow: Option<u8> = None;
+            for (rc, a) in &rs {
+                if hot(*a) {
+                    match *a {
+                        Act::WxpOpen(id) => hot_id = Some(id),
+                        Act::Settings(_) => hot_id = Some("settings"),
+                        Act::Power(p) => hot_pow = Some(p),
+                        _ => {}
+                    }
+                }
+                if let Act::App(i) = *a {
+                    let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+                    let sel = i == SEL.get();
+                    let hovered = hot(*a);
+                    if sel || hovered {
+                        fill_a(dc, *rc, rgb(255, 255, 255), sc(8), if hovered && sel { 64 } else if hovered { 48 } else { 36 });
+                    }
+                    if sel {
+                        fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, rgb(180, 234, 255), sc(3));
+                    }
+                    let ic = ICONS.with_borrow_mut(|m| {
+                        *m.entry(app.1.clone()).or_insert_with(|| {
+                            let t = lnk_target(&app.1);
+                            lnk_icon(&app.1, &t)
+                        })
+                    });
+                    let isz = sc(26);
+                    if !ic.is_null() {
+                        DrawIconEx(dc, rc.left + sc(10), (rc.top + rc.bottom - isz) / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                    }
+                    SelectObject(dc, f_txt);
+                    text(dc, &app.0, RECT { left: rc.left + sc(44), top: rc.top, right: rc.right - sc(10), bottom: rc.bottom }, rgb(255, 255, 255), DT_LEFT);
+                }
+            }
+            drop(apps);
+            wxp::paint_start_right(dc, w, hot_id, [f_txt, f_small, f_glyph, f_semi]);
+            wxp::paint_start_footer(dc, w, h, CONFIRM.get(), hot_pow, f_txt, f_small, f_glyph);
         }
         Kind::Start => {
             surface(dc, r(20, 20, w - 20, 56), card, sc(36));

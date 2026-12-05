@@ -30,7 +30,13 @@ fn ours(data: usize) -> bool {
 
 /// (background, hover, text, disabled text, separator) as COLORREF.
 fn colors() -> (u32, u32, u32, u32, u32) {
-    if ui::menu_dark() { (0x2C2C2C, 0x3D3D3D, 0xFFFFFF, 0x8C8C8C, 0x454545) } else { (0xF9F9F9, 0xEBEBEB, 0x1A1A1A, 0x9A9A9A, 0xE0E0E0) }
+    if wxp::on() {
+        (winrust_common::style::rgb(252, 254, 255), winrust_common::style::rgb(42, 130, 236), winrust_common::style::rgb(22, 40, 72), winrust_common::style::rgb(142, 162, 188), winrust_common::style::rgb(206, 224, 246))
+    } else if ui::menu_dark() {
+        (0x2C2C2C, 0x3D3D3D, 0xFFFFFF, 0x8C8C8C, 0x454545)
+    } else {
+        (0xF9F9F9, 0xEBEBEB, 0x1A1A1A, 0x9A9A9A, 0xE0E0E0)
+    }
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -54,6 +60,11 @@ unsafe fn insert(m: HMENU, id: usize, it: Item, sub: Option<HMENU>, disabled: bo
 #[allow(unsafe_op_in_unsafe_fn)]
 pub unsafe fn add(m: HMENU, id: usize, text: &str, glyph: Option<&'static str>, sub: Option<HMENU>, mark: Mark) {
     insert(m, id, Item { text: text.to_string(), glyph, sub: sub.is_some(), sep: false, mark }, sub, false);
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn add_opt(m: HMENU, id: usize, text: &str, glyph: Option<&'static str>, sub: Option<HMENU>, mark: Mark, disabled: bool) {
+    insert(m, id, Item { text: text.to_string(), glyph, sub: sub.is_some(), sep: false, mark }, sub, disabled);
 }
 
 /// A thin line between groups.
@@ -86,6 +97,8 @@ unsafe fn paint_frame(h: HWND, dc: HDC) {
 unsafe fn corners(h: HWND) {
     let pref: u32 = 2;
     DwmSetWindowAttribute(h, 33, &pref as *const u32 as _, 4);
+    let border: u32 = if wxp::on() { winrust_common::style::rgb(112, 162, 224) } else { 0xFFFF_FFFF };
+    DwmSetWindowAttribute(h, 34, &border as *const u32 as _, 4);
 }
 
 unsafe extern "system" fn frame_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
@@ -168,9 +181,8 @@ pub fn round_open() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
-/// Shows the menu at the cursor and returns the picked id (0 = none). Destroys the menu (and its submenus).
 #[allow(unsafe_op_in_unsafe_fn)]
-pub unsafe fn track(m: HMENU, owner: HWND) -> i32 {
+pub unsafe fn track_at(m: HMENU, owner: HWND, x: i32, y: i32) -> i32 {
     let br = CreateSolidBrush(colors().0);
     let mut info: MENUINFO = std::mem::zeroed();
     info.cbSize = size_of::<MENUINFO>() as u32;
@@ -179,15 +191,21 @@ pub unsafe fn track(m: HMENU, owner: HWND) -> i32 {
     info.dwStyle = MNS_NOCHECK; // we draw the marks; no empty check column
     SetMenuInfo(m, &info);
     let hk = SetWindowsHookExW(WH_CBT, Some(hook), ptr::null_mut(), GetCurrentThreadId());
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, ptr::null());
+    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner, ptr::null());
     if !hk.is_null() { UnhookWindowsHookEx(hk); }
     DestroyMenu(m);
     DeleteObject(br as HGDIOBJ);
     ITEMS.with_borrow_mut(|v| v.clear());
     DONE.with_borrow_mut(|d| d.clear());
     id
+}
+
+/// Shows the menu at the cursor and returns the picked id (0 = none). Destroys the menu (and its submenus).
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn track(m: HMENU, owner: HWND) -> i32 {
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    track_at(m, owner, pt.x, pt.y)
 }
 
 /// WM_MEASUREITEM for our rows. false = not ours.
@@ -211,8 +229,13 @@ pub unsafe fn measure(lp: LPARAM) -> bool {
     DeleteObject(f as HGDIOBJ);
     ReleaseDC(ptr::null_mut(), dc);
     // left: padding, icon, gap; right: room for the chevron
-    mi.itemWidth = (ui::sc(46) + sz.cx + ui::sc(48)).max(ui::sc(220)) as u32;
-    mi.itemHeight = ui::sc(34) as u32;
+    if wxp::on() {
+        mi.itemWidth = (ui::sc(52) + sz.cx + ui::sc(48)).max(ui::sc(230)) as u32;
+        mi.itemHeight = ui::sc(32) as u32;
+    } else {
+        mi.itemWidth = (ui::sc(46) + sz.cx + ui::sc(48)).max(ui::sc(220)) as u32;
+        mi.itemHeight = ui::sc(34) as u32;
+    }
     true
 }
 
@@ -223,6 +246,21 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
     if d.CtlType != ODT_MENU || !ours(d.itemData) { return false; }
     let it = &*(d.itemData as *const Item);
     let (dc, r) = (d.hDC, d.rcItem);
+    if wxp::on() {
+        wxp::paint_menu_row(
+            dc,
+            r,
+            &it.text,
+            it.glyph,
+            it.sub,
+            it.sep,
+            it.mark,
+            d.itemState & ODS_SELECTED != 0,
+            d.itemState & ODS_DISABLED != 0,
+        );
+        ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+        return true;
+    }
     let (bg, hover, fg, dim, line) = colors();
     let b = CreateSolidBrush(bg);
     FillRect(dc, &r, b);

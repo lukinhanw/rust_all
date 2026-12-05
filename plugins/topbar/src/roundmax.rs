@@ -34,12 +34,15 @@ pub(crate) fn on() -> bool {
     ON.load(Relaxed) == 1
 }
 
+/// Active only when turned on and the selected theme is the floating dock.
+pub(crate) fn active() -> bool {
+    on() && winrust_common::style::style() == winrust_common::style::Style::Dock
+}
+
 pub(crate) fn set_on(v: bool) {
     ON.store(v as u8, Relaxed);
     let _ = std::fs::write(on_file(), if v { "1" } else { "0" });
-    if v {
-        unsafe { all_now() };
-    }
+    unsafe { sync() };
 }
 
 /// Apps left alone: %APPDATA%\topbar-roundmax-skip.txt, one exe name per line (opera.exe).
@@ -58,6 +61,9 @@ thread_local! {
 
 /// Is `w` one of the windows we zoomed (still at that size)? The dock treats it like a maximized one.
 pub(crate) unsafe fn zoomed(w: HWND) -> bool {
+    if !active() {
+        return false;
+    }
     let Some((_, z)) = ZOOMS.with_borrow(|z| z.get(&(w as usize)).copied()) else { return false };
     let mut p: WINDOWPLACEMENT = zeroed();
     p.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -85,7 +91,7 @@ unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, w: HWND, id: i32, chil
     let max = IsZoomed(w) != 0 && IsWindowVisible(w) != 0;
     let new = SEEN.with_borrow_mut(|s| if max { s.insert(w as usize) } else { s.remove(&(w as usize)); false });
     let bar = crate::BAR.load(Relaxed) as HWND;
-    if new && !bar.is_null() && on() {
+    if new && !bar.is_null() && active() {
         PostMessageW(bar, ROUND_MAX, w as usize, 0);
     }
 }
@@ -116,8 +122,45 @@ pub(crate) unsafe fn later(w: HWND) {
     }
 }
 
+/// Applies or undoes roundmax after the theme or setting changes.
+pub(crate) unsafe fn sync() {
+    if active() {
+        all_now();
+    } else {
+        restore_all();
+    }
+}
+
+/// Turns windows we zoomed back into normal maximized windows (leaving alone any the user moved/resized).
+unsafe fn restore_all() {
+    for (h, (old, z)) in ZOOMS.with_borrow_mut(std::mem::take) {
+        let w = h as HWND;
+        if IsWindow(w) == 0 {
+            continue;
+        }
+        let mut p: WINDOWPLACEMENT = zeroed();
+        p.length = size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(w, &mut p) == 0 || !same(p.rcNormalPosition, z) {
+            continue;
+        }
+        p.rcNormalPosition = old;
+        if p.showCmd == SW_SHOWNORMAL as u32 {
+            p.flags = 0;
+            p.showCmd = SW_SHOWMAXIMIZED as u32;
+        } else if p.showCmd == SW_SHOWMINIMIZED as u32 {
+            p.flags = WPF_RESTORETOMAXIMIZED;
+        } else {
+            continue;
+        }
+        SetWindowPlacement(w, &p);
+    }
+}
+
 /// The windows maximized already (the bar starts, the setting is turned on).
 pub(crate) unsafe fn all_now() {
+    if !active() {
+        return;
+    }
     unsafe extern "system" fn each(w: HWND, _: LPARAM) -> windows_sys::core::BOOL {
         if IsZoomed(w) != 0 && IsWindowVisible(w) != 0 {
             zoom(w);
@@ -135,7 +178,7 @@ fn same(a: RECT, b: RECT) -> bool {
 /// it had before.
 pub(crate) unsafe fn zoom(w: HWND) {
     ZOOMS.with_borrow_mut(|z| z.retain(|&h, _| IsWindow(h as HWND) != 0));
-    if !on() || IsZoomed(w) == 0 || IsWindowVisible(w) == 0 || GetAncestor(w, GA_PARENT) != GetDesktopWindow() {
+    if !active() || IsZoomed(w) == 0 || IsWindowVisible(w) == 0 || GetAncestor(w, GA_PARENT) != GetDesktopWindow() {
         return;
     }
     let mut pid = 0u32;

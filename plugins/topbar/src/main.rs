@@ -43,6 +43,7 @@ mod menubar; // the dock style's menu bar at the top of the screen
 mod roundmax; // maximized windows keep their round corners
 mod mag; // the dock's magnification
 mod appmenu; // the app's menus on the menu bar
+mod wxp; // Super WXP: modern Windows XP taskbar
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -89,6 +90,10 @@ fn vert() -> bool {
 /// The floating dock (a pill in the middle of the bottom edge); a side bar is never a dock.
 fn dock() -> bool {
     style() == Style::Dock && !vert()
+}
+/// The Super WXP taskbar (horizontal modern Windows XP bar).
+fn wxp_bar() -> bool {
+    style() == Style::SuperWxp && !vert()
 }
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
@@ -1605,6 +1610,7 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
 }
 
 struct Layout {
+    w: i32,
     x0: i32, // first slot: the search button; Start and the rest follow
     bw: i32,
     gap: i32,
@@ -1622,7 +1628,7 @@ fn dock_bw() -> i32 {
 fn layout(w: i32) -> Layout {
     if dock() {
         // the dock: Start and the apps only (the rest is on the menu bar)
-        return Layout { x0: mag::reserve() + sc(DOCK_PAD), bw: dock_bw(), gap: sc(4), power: (w, w), apps: (w, w), sys: (w, w), clock: (w, w) };
+        return Layout { w, x0: mag::reserve() + sc(DOCK_PAD), bw: dock_bw(), gap: sc(4), power: (w, w), apps: (w, w), sys: (w, w), clock: (w, w) };
     }
     full_layout(w, 90)
 }
@@ -1641,7 +1647,7 @@ fn full_layout(w: i32, clock_w: i32) -> Layout {
     // slot left (centering only search + Start + pins pushed a full bar of windows off to the right)
     let right_limit = w - margin - (n * (bw + gap) - gap); // never into the tray
     let centered = (w - (n * (bw + gap) - gap)) / 2;
-    Layout { x0: if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(sc(GEAR_X.0 + GEAR_X.1 + 6)), bw, gap, power, apps, sys, clock } // clear of the gear
+    Layout { w, x0: if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(sc(GEAR_X.0 + GEAR_X.1 + 6)), bw, gap, power, apps, sys, clock } // clear of the gear
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -1649,6 +1655,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
     let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
+    if wxp_bar() {
+        return wxp::hit(r.right, x);
+    }
     if dock() {
         return mag::hit(&l, x); // where the buttons are now, grown or not
     }
@@ -2028,7 +2037,7 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
             if w == GetForegroundWindow() {
                 menubar::dirty(); // its title is on the menu bar
             }
-            !known() && top() // title set: a window with no title had no button yet
+            (wxp_bar() && known()) || (!known() && top()) // title set: open XP tabs show titles, or a window with no title had no button yet
         }
         _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
     };
@@ -2041,8 +2050,16 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
 unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
-    (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
+    let fg = GetForegroundWindow();
+    let wxp = wxp_bar();
+    let act_w = if wxp { app_window() } else { fg };
+    BTNS.with_borrow(|b| {
+        b.iter().for_each(|b| {
+            let title = if wxp && !act_w.is_null() && b.wins.contains(&act_w) { wxp::btn_label(b, act_w) } else { String::new() };
+            (b.pin, b.icon as usize, title, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h);
+        })
+    });
+    (fg as usize, act_w as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
 }
@@ -2360,6 +2377,10 @@ unsafe fn paint(hwnd: HWND) {
         paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
         break 'horiz;
     }
+    if wxp_bar() {
+        wxp::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+        break 'horiz;
+    }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
     let (top, bot) = (mag::head() + sc(4), h - sc(4)); // the dock's panel sits under the room for grown icons
@@ -2511,7 +2532,9 @@ unsafe fn paint(hwnd: HWND) {
         UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
     } else {
         // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        if !wxp_bar() {
+            BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        }
         content(dc);
         BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
     }
@@ -3260,6 +3283,12 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     let (w, l) = ((*info).hwnd, bar_layout(bar));
     let exe = exe_of(w);
     let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
+    if wxp_bar() && !vert() {
+        let (x0, x1) = i.and_then(|idx| wxp::btn_span(l.w, idx)).unwrap_or((l.w / 2 - sc(24), l.w / 2 + sc(24)));
+        let top = bar_top() + sc(4);
+        (*info).set(RECT { left: x0, top, right: x1, bottom: top + bar_h() - sc(8) });
+        return;
+    }
     let x = match i {
         Some(i) => l.x0 + (i as i32 + lead()) * (l.bw + l.gap),
         None => (l.x0 + l.apps.0) / 2, // no button (yet): the middle of the bar
@@ -3284,6 +3313,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
 
 /// A bar element's middle along the bar, from the bar's start.
 fn tip_x(l: &Layout, h: i32) -> i32 {
+    if wxp_bar() {
+        return wxp::tip_x(l.w, h);
+    }
     if dock() && h >= 0 {
         if let Some(&(x, w, _)) = mag::now(l).get(h as usize) {
             return (x + w / 2.0) as i32;

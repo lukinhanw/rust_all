@@ -48,6 +48,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
         Win98 => "Windows 98",
         Win7 => "Windows 7",
+        SuperWxp => "Super WXP",
     }
 }
 
@@ -55,6 +56,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
 pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
     place(bar);
+    crate::roundmax::sync();
     if moved {
         bar_anim(bar);
     }

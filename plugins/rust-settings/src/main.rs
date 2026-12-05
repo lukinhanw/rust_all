@@ -24,6 +24,7 @@ mod power;
 mod sys;
 mod wifi;
 mod wu;
+mod wxp;
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -130,12 +131,14 @@ struct App {
     pages: Vec<Page>,
     page: usize,
     dpi: i32,
-    fonts: [isize; 6], // see refresh_fonts
+    fonts: [isize; 7], // see refresh_fonts
     mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
     pending: u32,      // seconds left to confirm a display change; 0 = nothing to confirm
     drag: Option<audio::Src>, // a volume slider is being dragged
     scroll: i32,       // how far the rows are scrolled up, logical px
     hover: Option<usize>, // the clickable row under the pointer
+    cap_hover: Option<usize>, // hovered XP caption button (0..3)
+    nav_hover: Option<usize>, // hovered sidebar page index
     prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
     edit: isize,            // its text field (HWND), 0 when no prompt
     brush: isize,           // the field's background brush
@@ -397,8 +400,8 @@ fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)> {
     let pk = a.pick.as_ref()?;
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
     let (cl, cr) = col(cw, a.dpi);
-    let scroll = a.scroll.min(max_scroll(a.pages.get(a.page).map_or(0, |pg| pg.rows.len()), ch * 96 / a.dpi.max(1)));
-    let row_top = p(ROWS_TOP + ROW_H * pk.row as i32 - scroll);
+    let scroll = a.scroll.min(max_scroll_at(a.pages.get(a.page).map_or(0, |pg| pg.rows.len()), ch * 96 / a.dpi.max(1), rows_top()));
+    let row_top = p(rows_top() + ROW_H * pk.row as i32 - scroll);
     let n = pk.items.len().min(PICK_MAX);
     let (w, h) = (p(280).min(cr - cl), p(12 + PICK_ROW * n as i32));
     let left = cr - w - p(6);
@@ -751,6 +754,21 @@ struct Theme {
 }
 
 fn theme() -> Theme {
+    if wxp::on() {
+        return Theme {
+            bg: rgb(242, 248, 255),
+            side: rgb(36, 120, 226),
+            card: rgb(255, 255, 255),
+            sep: rgb(196, 218, 244),
+            hover: rgb(224, 240, 255),
+            sel: rgb(236, 246, 255),
+            accent: rgb(22, 108, 224),
+            fg: rgb(22, 42, 74),
+            dim: rgb(78, 108, 148),
+            off: rgb(196, 212, 232),
+            square: false,
+        };
+    }
     let p = winrust_common::style::pal();
     let up = |t: f32| mix(p.bg, p.text, t);
     let card = winrust_common::style::card();
@@ -836,6 +854,14 @@ const NAV_TOP: i32 = 14;
 const NAV_H: i32 = 40;
 const COL_MAX: i32 = 760;
 
+fn nav_top() -> i32 {
+    if wxp::on() { wxp::TITLE_H + wxp::NAV_TOP } else { NAV_TOP }
+}
+
+fn rows_top() -> i32 {
+    if wxp::on() { wxp::TITLE_H + wxp::ROWS_TOP } else { ROWS_TOP }
+}
+
 /// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
 fn col(cw: i32, dpi: i32) -> (i32, i32) {
     let p = |v: i32| v * dpi / 96;
@@ -891,24 +917,30 @@ fn arr_box(a: &App, cw: i32) -> Option<RECT> {
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
     let i = a.pages.get(a.page)?.rows.iter().position(|r| matches!(r, Row::Arrange(0)))?;
     let (cl, cr) = col(cw, a.dpi);
-    let top = p(ROWS_TOP + ROW_H * i as i32 - a.scroll);
+    let top = p(rows_top() + ROW_H * i as i32 - a.scroll);
     Some(RECT { left: cl + p(16), top: top + p(10), right: cr - p(16), bottom: top + p(ROW_H * 4) - p(10) })
 }
 
 /// The most the rows of `rows` rows can be scrolled in a client area `ch` px high (logical px).
+fn max_scroll_at(rows: usize, ch: i32, top: i32) -> i32 {
+    (top + ROW_H * rows as i32 + 24 - ch).max(0)
+}
+
+#[cfg(test)]
 fn max_scroll(rows: usize, ch: i32) -> i32 {
-    (ROWS_TOP + ROW_H * rows as i32 + 24 - ch).max(0)
+    max_scroll_at(rows, ch, ROWS_TOP)
 }
 
 /// Paints the title bar and border in the style's colours (Windows 11; older Windows ignores the calls and keeps its own).
 unsafe fn frame(hwnd: HWND) {
     let t = theme();
     let set = |attr: u32, v: u32| unsafe { windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as _, 4) };
-    set(20, !winrust_common::style::style().light() as u32); // dark caption buttons, except on the light style
+    set(20, (!winrust_common::style::style().light() && !wxp::on()) as u32); // dark caption buttons, except on the light style
     set(35, t.side); // caption colour: one surface with the sidebar
     set(36, t.fg); // caption text
     set(34, t.sep); // border
     set(33, if t.square { 1 } else { 2 }); // corners: square / round
+    unsafe { SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED) };
 }
 
 /// (Re)creates the fonts when the style's face (Segoe UI Variable / Consolas) differs from the one in use.
@@ -921,7 +953,7 @@ fn refresh_fonts() {
         }
         let font = |h: f32, w: i32, face: &str| unsafe { CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize };
         let (face, icons) = (winrust_common::style::ui_face(), winrust_common::style::icon_face());
-        let new = [font(14.5, 400, face), font(28.0, 600, face), font(16.0, 400, icons), font(12.0, 400, face), font(12.5, 600, face), font(13.0, 400, icons)];
+        let new = [font(14.5, 400, face), font(28.0, 600, face), font(16.0, 400, icons), font(12.0, 400, face), font(12.5, 600, face), font(13.0, 400, icons), font(14.5, 600, face)];
         for f in a.fonts.into_iter().filter(|&f| f != 0) {
             unsafe { DeleteObject(f as _) };
         }
@@ -944,9 +976,14 @@ unsafe fn paint(hwnd: HWND) {
             let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
             let rd = |v: i32| if t.square { 0 } else { p(v) };
             let inset = |r: RECT, n: i32| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
-            let [body, title, icon, small, section, icon_s] = a.fonts;
+            let [body, title, icon, small, section, icon_s, body_bold] = a.fonts;
+            let is_wxp = wxp::on();
             // a switch at the right end of `inner`: None is drawn disabled
             let switch = |inner: RECT, r: RECT, on: Option<bool>| {
+                if is_wxp {
+                    wxp::paint_switch(mem, r, inner, a.dpi, on);
+                    return;
+                }
                 let (w, h) = (p(42), p(24));
                 let (l, tp) = (inner.right - w, r.top + (r.bottom - r.top - h) / 2);
                 let lit = on == Some(true);
@@ -956,64 +993,87 @@ unsafe fn paint(hwnd: HWND) {
                 let kx = if lit { l + w - k - p(2) } else { l + p(2) };
                 shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
             };
-            shape(mem, rc, t.bg, 0);
-            // sidebar: one surface with the title bar, a hairline to the content
-            winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
-            shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
-            shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
-            for (i, pg) in a.pages.iter().enumerate() {
-                let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
-                let sel = i == a.page;
-                if sel {
-                    shape(mem, r, t.sel, rd(8));
-                }
-                let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
-                let s = p(26);
-                let tr = RECT { left: r.left + p(8), top: (r.top + r.bottom - s) / 2, right: r.left + p(8) + s, bottom: (r.top + r.bottom + s) / 2 };
-                if t.square {
-                    text(mem, icon_s, glyph, tr, if sel { t.accent } else { t.dim }, DT_CENTER);
-                } else {
-                    shape(mem, tr, tile, p(14));
-                    text(mem, icon_s, glyph, tr, rgb(255, 255, 255), DT_CENTER);
-                }
-                text(mem, body, &pg.title, RECT { left: tr.right + p(12), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
-            }
-            let Some(pg) = a.pages.get(a.page) else { return };
             let (cl, cr) = col(cw, a.dpi);
-            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
+            let Some(pg) = a.pages.get(a.page) else { return };
+            if is_wxp {
+                let top_y = p(wxp::TITLE_H);
+                wxp::paint_content_bg(mem, p(SIDE), top_y, cw, ch, a.dpi, cl, cr, &pg.title, a.page, title);
+                wxp::paint_sidebar_bg(mem, p(SIDE), top_y, ch, a.dpi, section);
+                let nt = nav_top();
+                for (i, nav_pg) in a.pages.iter().enumerate() {
+                    let r = RECT { left: p(10), top: p(nt + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(nt + NAV_H * (i as i32 + 1) - 2) };
+                    wxp::paint_nav_item(mem, r, a.dpi, &nav_pg.title, i, i == a.page, a.nav_hover == Some(i), body, body_bold);
+                }
+                let win_title = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置");
+                wxp::paint_titlebar(mem, cw, a.dpi, win_title, IsZoomed(hwnd) != 0, a.cap_hover, body_bold, icon_s);
+            } else {
+                shape(mem, rc, t.bg, 0);
+                // sidebar: one surface with the title bar, a hairline to the content
+                winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
+                shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
+                shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
+                for (i, nav_pg) in a.pages.iter().enumerate() {
+                    let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
+                    let sel = i == a.page;
+                    if sel {
+                        shape(mem, r, t.sel, rd(8));
+                    }
+                    let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
+                    let s = p(26);
+                    let tr = RECT { left: r.left + p(8), top: (r.top + r.bottom - s) / 2, right: r.left + p(8) + s, bottom: (r.top + r.bottom + s) / 2 };
+                    if t.square {
+                        text(mem, icon_s, glyph, tr, if sel { t.accent } else { t.dim }, DT_CENTER);
+                    } else {
+                        shape(mem, tr, tile, p(14));
+                        text(mem, icon_s, glyph, tr, rgb(255, 255, 255), DT_CENTER);
+                    }
+                    text(mem, body, &nav_pg.title, RECT { left: tr.right + p(12), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
+                }
+                text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
+            }
             // rows scroll under the title: nothing is drawn above their top edge
+            let rtop = rows_top();
             let saved = SaveDC(mem);
-            IntersectClipRect(mem, p(SIDE) + 1, p(ROWS_TOP - 8), cw, ch);
-            let scroll = a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1)));
+            IntersectClipRect(mem, p(SIDE) + 1, p(rtop - 8), cw, ch);
+            let scroll = a.scroll.min(max_scroll_at(pg.rows.len(), ch * 96 / a.dpi.max(1), rtop));
             let n = pg.rows.len();
             let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
             for (i, row) in pg.rows.iter().enumerate() {
-                let y = p(ROWS_TOP + ROW_H * i as i32 - scroll);
+                let y = p(rtop + ROW_H * i as i32 - scroll);
                 let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
                 if r.bottom < 0 || r.top > ch {
                     continue;
                 }
                 if let Row::Header(s) = row {
-                    text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
+                    if is_wxp {
+                        wxp::paint_header_bar(mem, r, a.dpi, s, section);
+                    } else {
+                        text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
+                    }
                     continue;
                 }
-                // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
                 let (first, last) = (i == 0 || is_head(i - 1), i + 1 == n || is_head(i + 1));
-                // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
-                let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
-                shape(mem, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
-                shape(mem, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
-                if first {
-                    shape(mem, RECT { top: r.top + rad, bottom: mid + 1, ..r }, t.card, 0); // squares the bottom corners of the top half
-                }
-                if last {
-                    shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
-                }
-                if !first {
-                    shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
-                }
-                if a.hover == Some(i) {
-                    shape(mem, inset(r, p(4)), t.hover, rd(9) * 2);
+                if is_wxp {
+                    let has_header = i > 0 && is_head(i - 1);
+                    wxp::paint_card_row_bg(mem, r, a.dpi, first, has_header, last, a.hover == Some(i));
+                } else {
+                    // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
+                    // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
+                    let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
+                    shape(mem, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
+                    shape(mem, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
+                    if first {
+                        shape(mem, RECT { top: r.top + rad, bottom: mid + 1, ..r }, t.card, 0); // squares the bottom corners of the top half
+                    }
+                    if last {
+                        shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
+                    }
+                    if !first {
+                        shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
+                    }
+                    if a.hover == Some(i) {
+                        shape(mem, inset(r, p(4)), t.hover, rd(9) * 2);
+                    }
                 }
                 let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
                 match row {
@@ -1034,9 +1094,10 @@ unsafe fn paint(hwnd: HWND) {
                         text(mem, body, value, RECT { left: inner.left + lw + p(16), ..inner }, t.dim, DT_RIGHT);
                     }
                     Row::Cycle(label, value, op) => {
-                        text(mem, body, label, inner, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
+                        let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);
+                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
                         let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
-                        let vr = RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner };
+                        let vr = RECT { left: inner.left + lw + p(16), right: inner.right - if chev { p(22) } else { 0 }, ..inner };
                         let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
                         text(mem, body, &value(), vr, if open { t.accent } else { t.dim }, DT_RIGHT);
                         if chev {
@@ -1130,13 +1191,18 @@ unsafe fn paint(hwnd: HWND) {
                         text(mem, body, label, inner, t.fg, DT_LEFT);
                         let (l, rt) = track(cw, a.dpi);
                         let v = audio::volume(*src);
-                        let (cy, h) = ((r.top + r.bottom) / 2, p(4));
-                        shape(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, t.off, rd(h));
-                        let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
-                        shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
-                        if v.is_some() {
-                            shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
-                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
+                        let cy = (r.top + r.bottom) / 2;
+                        if is_wxp {
+                            wxp::paint_slider(mem, l, rt, cy, a.dpi, v);
+                        } else {
+                            let h = p(4);
+                            shape(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, t.off, rd(h));
+                            let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
+                            shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
+                            if v.is_some() {
+                                shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
+                                shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
+                            }
                         }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
@@ -1182,7 +1248,7 @@ unsafe fn paint(hwnd: HWND) {
                 let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
                 let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
                 let rad = rd(12) * 2;
-                let light = winrust_common::style::style().light();
+                let light = winrust_common::style::style().light() || is_wxp;
                 shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
@@ -1235,18 +1301,19 @@ enum Act {
 /// The row under client y (device px), None above the rows or past the last one.
 fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    if y < p(ROWS_TOP - 8) {
+    let top = rows_top();
+    if y < p(top - 8) {
         return None;
     }
     let rows = &a.pages.get(a.page)?.rows;
-    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
+    row_at(y + p(a.scroll), p(top), p(ROW_H), rows.len())
 }
 
 fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
     APP.with_borrow(|a| {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
         if x < p(SIDE) {
-            return row_at(y, p(NAV_TOP), p(NAV_H), a.pages.len()).map(Act::Page);
+            return row_at(y, p(nav_top()), p(NAV_H), a.pages.len()).map(Act::Page);
         }
         let rows = &a.pages.get(a.page)?.rows;
         match rows.get(row_at_scrolled(a, y)?)? {
@@ -1461,7 +1528,7 @@ unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
         GetClientRect(hwnd, &mut rc);
         APP.with_borrow_mut(|a| {
             let n = a.pages.get(a.page).map_or(0, |p| p.rows.len());
-            a.scroll = (a.scroll + by).clamp(0, max_scroll(n, rc.bottom * 96 / a.dpi.max(1)));
+            a.scroll = (a.scroll + by).clamp(0, max_scroll_at(n, rc.bottom * 96 / a.dpi.max(1), rows_top()));
         });
     }
 }
@@ -1688,6 +1755,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         match msg {
+            WM_NCCALCSIZE if wp != 0 && wxp::on() => return wxp::nc_calc(hwnd, lp),
+            WM_NCHITTEST if wxp::on() => {
+                let dpi = APP.with_borrow(|a| a.dpi);
+                return wxp::nc_hit(hwnd, lp, dpi, DefWindowProcW(hwnd, msg, wp, lp));
+            }
             WM_PAINT => {
                 paint(hwnd);
                 0
@@ -1861,7 +1933,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let changed = APP.with_borrow_mut(|a| {
                     let side = a.dpi * SIDE / 96;
                     let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))));
-                    std::mem::replace(&mut a.hover, now) != now
+                    let mut chg = std::mem::replace(&mut a.hover, now) != now;
+                    if wxp::on() {
+                        let ch_now = wxp::cap_hit(rc.right, a.dpi, x, y);
+                        chg |= std::mem::replace(&mut a.cap_hover, ch_now) != ch_now;
+                        let nt = a.dpi * nav_top() / 96;
+                        let nh = a.dpi * NAV_H / 96;
+                        let nv_now = (x < side && y >= nt).then(|| row_at(y, nt, nh, a.pages.len())).flatten();
+                        chg |= std::mem::replace(&mut a.nav_hover, nv_now) != nv_now;
+                    } else {
+                        chg |= a.cap_hover.take().is_some() | a.nav_hover.take().is_some();
+                    }
+                    chg
                 });
                 if changed {
                     InvalidateRect(hwnd, null(), 0);
@@ -1869,7 +1952,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSELEAVE => {
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
+                if APP.with_borrow_mut(|a| a.hover.take().is_some() | a.cap_hover.take().is_some() | a.nav_hover.take().is_some()) {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -1902,6 +1985,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetClientRect(hwnd, &mut rc);
                 // an open list takes the click: an item is chosen, anywhere else only closes it
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                if wxp::on() {
+                    let dpi = APP.with_borrow(|a| a.dpi);
+                    if let Some(cap) = wxp::cap_hit(rc.right, dpi, x, y) {
+                        match cap {
+                            0 => { ShowWindow(hwnd, SW_MINIMIZE); }
+                            1 => { ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE }); }
+                            _ => { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+                        }
+                        return 0;
+                    }
+                }
                 if let Some(picked) = APP.with_borrow_mut(|a| {
                     let it = pick_item(a, rc.right, rc.bottom, x, y);
                     a.pick.take().map(|pk| it.map(|i| (pk.op, i)))

@@ -27,6 +27,7 @@ mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress i
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod menu; // right-click menus drawn like Windows 11's
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod wxp; // Super WXP: modern Windows XP look
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
@@ -607,6 +608,36 @@ fn set_icons_hidden(hide: bool) {
     unsafe { ShowWindow(list, if hide { SW_HIDE } else { SW_SHOW }) };
 }
 
+/// Dropdown menu for the Super WXP "+ Novo" toolbar button: create folder, text document, or open a new tab.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn new_menu(h: HWND) {
+    let (mut cr, tabs_n) = (std::mem::zeroed::<RECT>(), ST.with_borrow(|st| st.tabs.len()));
+    GetClientRect(h, &mut cr);
+    let l = wxp::chrome_layout(cr.right, tabs_n);
+    let mut pt = POINT { x: l.new_btn.left, y: l.new_btn.bottom + ui::sc(2) };
+    windows_sys::Win32::Graphics::Gdi::ClientToScreen(h, &mut pt);
+    let dir = cur_dir();
+    let can_create = !in_zip() && !dir.as_os_str().is_empty();
+    let m = CreatePopupMenu();
+    menu::add_opt(m, 1, t!("Папку", "Folder", pt: "Pasta"), Some("\u{E8B7}"), None, menu::Mark::None, !can_create);
+    menu::add_opt(m, 2, t!("Текстовый документ", "Text document", pt: "Documento de texto"), Some("\u{E8A5}"), None, menu::Mark::None, !can_create);
+    menu::sep(m);
+    menu::add(m, 3, t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova aba", zh: "新建标签页"), Some("\u{ECC8}"), None, menu::Mark::None);
+    let id = menu::track_at(m, h, pt.x, pt.y);
+    match id {
+        1 if can_create => {
+            new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹"), true);
+            reload(h);
+        }
+        2 if can_create => {
+            new_entry(&dir, t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt"), false);
+            reload(h);
+        }
+        3 => tab_new(),
+        _ => {}
+    }
+}
+
 /// Right click on empty space: the folder's own menu, laid out and drawn like Windows 11's (View / Sort by / Group by
 /// submenus, New, Paste, Properties; Fluent icons, rounded corners; light or dark with Windows on the desktop).
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -805,6 +836,9 @@ fn known_name(p: &Path) -> Option<&'static str> {
 /// the lists are not in step (nothing is added then).
 fn pack_icon(p: &Path, dir: bool, ext: &str) -> Option<i32> {
     use winrust_common::icons;
+    if !icons::enabled() {
+        return None;
+    }
     let (kind, name) = icons::pick(ext, dir, if dir { known_name(p) } else { None })?;
     let name = if kind == "folders" && icons::file(kind, &name).is_none() { "folder".to_string() } else { name };
     if let Some(i) = PACK.with_borrow(|m| m.get(&(kind.to_string(), name.clone())).copied()) { return (i >= 0).then_some(i); }
@@ -2119,7 +2153,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         if m == winrust_common::style::msg() {
             // the topbar switched the WinRust style: take it now (the desktop's list keeps its see-through colours)
             winrust_common::style::reload();
-            if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); }
+            ST.with_borrow_mut(|s| {
+                for r in &mut s.rows {
+                    r.icon = -1;
+                    r.thumb = -2;
+                }
+                if !s.list.is_null() {
+                    InvalidateRect(s.list, ptr::null(), 1);
+                }
+            });
+            if desk() {
+                ui::dark_mode(true);
+                InvalidateRect(h, ptr::null(), 1);
+            } else {
+                ui::restyle(h);
+            }
             return 0;
         }
         // the file manager has no title bar: its tab row is one (minimize / maximize / close sit there, see ui::nc_calc)
@@ -2261,6 +2309,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
+            WM_MOUSEMOVE if !desk() && wxp::on() => {
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                ui::main_hover(h, cr.right, (lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+                0
+            }
+            WM_MOUSELEAVE if !desk() && wxp::on() => { ui::main_leave(h); 0 }
             WM_LBUTTONDOWN if !desk() && ui::status_click(h, (lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32) => 0, // the path bar
             ui::WM_UI => {
                 match wp {
@@ -2286,8 +2341,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             _ => {}
                         }
                     }
+                    15 => new_menu(h),
+                    16 => undo(h),
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { load(h, p); } } // a folder in the left pane
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path bar
+                    22 => {
+                        if let Some((is_dir, target)) = wxp::task_target(lp as usize) {
+                            if is_dir {
+                                load(h, PathBuf::from(target));
+                            } else {
+                                let _ = winrust_common::settings::open(&target);
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 0

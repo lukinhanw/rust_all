@@ -1,4 +1,4 @@
-﻿//! The look of the file manager window, like macOS's Finder in the palette of topbar: the floating left pane with the window
+//! The look of the file manager window, like macOS's Finder in the palette of topbar: the floating left pane with the window
 //! buttons and search box, the toolbar (back / forward, the folder's name, view, file commands, address, new tab), the tabs, the path and status
 //! bars are painted by hand (double buffered, eased hover, click flash); the file list is the native list themed with
 //! taller, striped rows. Everything is scaled by the system DPI.
@@ -10,9 +10,13 @@ use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System:
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
 use winrust_common::{lang, Lang, t, tf};
-// sunk surfaces: darker than the window on the dark styles, white on the light one
-pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
-pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+fn light_ui() -> bool { winrust_common::style::style().light() || wxp::on() }
+// sunk surfaces: darker than the window on the dark styles, white on the light one (and ice-white in Super WXP)
+pub fn listbg() -> u32 { if wxp::on() { winrust_common::style::rgb(248, 251, 255) } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
+pub fn pill() -> u32 { if wxp::on() { winrust_common::style::rgb(255, 255, 255) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+fn list_text() -> u32 { if wxp::on() { winrust_common::style::rgb(24, 34, 52) } else { pal().text } }
+fn list_dim() -> u32 { if wxp::on() { winrust_common::style::rgb(92, 112, 140) } else { pal().dim } }
+fn list_sel() -> u32 { if wxp::on() { winrust_common::style::rgb(32, 122, 232) } else { pal().accent } }
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const TOOL_H: i32 = 52; // the toolbar row (and the window buttons' row in the pane): moves the window like a title bar
@@ -23,19 +27,19 @@ pub const WM_UI: u32 = WM_APP + 4; // chrome -> window: wp = action (see Hit), l
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
 // what the pointer is over / what a click does
-const NONE: i32 = -1;
-const BACK: i32 = 1;
-const FWD: i32 = 2;
+pub(crate) const NONE: i32 = -1;
+pub(crate) const BACK: i32 = 1;
+pub(crate) const FWD: i32 = 2;
 const NEWTAB: i32 = 5; // the toolbar's new tab button
-const VIEW: i32 = 6;
-const PLUS: i32 = 7;
-const ADDR: i32 = 8; // the toolbar's address button: type a path
+pub(crate) const VIEW: i32 = 6;
+pub(crate) const PLUS: i32 = 7;
+pub(crate) const ADDR: i32 = 8; // the toolbar's address button: type a path
 const COPY: i32 = 9; // in the pill while a path is typed: copy the folder's path
-const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
+pub(crate) const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
-const TAB: i32 = 100; // + index
-const CLOSE: i32 = 200; // + index
-const CAP: i32 = 300; // + 0..2: minimize, maximize / restore, close (Windows' own buttons, at the right of the toolbar)
+pub(crate) const TAB: i32 = 100; // + index
+pub(crate) const CLOSE: i32 = 200; // + index
+pub(crate) const CAP: i32 = 300; // + 0..2: minimize, maximize / restore, close (Windows' own buttons, at the right of the toolbar)
 
 thread_local! {
     static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each part of the path bar was painted (window coordinates)
@@ -130,7 +134,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// Eased 0..1 hover value of one element; keeps the painter running while it moves.
-fn hv(key: i32, on: bool) -> f32 {
+pub(crate) fn hv(key: i32, on: bool) -> f32 {
     let t = now();
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
@@ -163,7 +167,7 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
 pub fn dark_title(h: HWND) {
     unsafe {
         let set = |attr: u32, v: i32| { DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4); };
-        set(20, !winrust_common::style::style().light() as i32); // immersive dark mode, except on the light style
+        set(20, !light_ui() as i32); // immersive dark mode, except on the light styles
         set(33, if winrust_common::style::style().square() { 1 } else { 2 }); // round corners, square in the terminal and tiling styles
         set(35, pal().bg as i32); // caption
         set(36, pal().text as i32); // caption text
@@ -187,7 +191,7 @@ fn apps_light() -> bool {
 /// black ones); the desktop follows Windows' light / dark app mode, so its right-click menu looks like the Windows 11
 /// desktop's own.
 pub fn dark_mode(desktop: bool) {
-    let dark = if desktop { !apps_light() } else { !winrust_common::style::style().light() };
+    let dark = if wxp::on() { false } else if desktop { !apps_light() } else { !light_ui() };
     MENU_DARK.store(dark, Relaxed);
     unsafe {
         let m = LoadLibraryW(w("uxtheme.dll").as_ptr());
@@ -222,19 +226,24 @@ pub unsafe fn restyle(h: HWND) {
     }
     dark_title(h);
     // the window class was registered with the old background brush (shows while a pane resizes)
-    let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(pal().bg) as isize);
+    let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(listbg()) as isize);
     DeleteObject(old as HGDIOBJ);
+    let b = BRUSH.replace(0);
+    if b != 0 { DeleteObject(b as HGDIOBJ); }
+    let (_, sb) = SBRUSH.replace((u32::MAX, 0));
+    if sb != 0 { DeleteObject(sb as HGDIOBJ); }
+    relayout();
     RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
 /// The list in the style's colours: themed scrollbars and header (dark, or light for a light style), own font, taller rows.
 pub fn style_list(list: HWND) {
     unsafe {
-        let light = winrust_common::style::style().light();
+        let light = light_ui();
         SetWindowTheme(list, w(if light { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
         SetWindowTheme(hdr, w(if light { "ItemsView" } else { "DarkMode_ItemsView" }).as_ptr(), ptr::null());
-        for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
+        for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, list_text())] { SendMessageW(list, m, 0, c as isize); }
         SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
         row_height(list, true);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
@@ -312,7 +321,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             };
             rh = rh.max(1);
             while y < cr.bottom {
-                let c = if k % 2 == 1 { mix(listbg(), pal().text, 0.03) } else { listbg() };
+                let c = if k % 2 == 1 { mix(listbg(), list_text(), if wxp::on() { 0.025 } else { 0.03 }) } else { listbg() };
                 let b = CreateSolidBrush(c);
                 FillRect(dc, &rc(0, y, cr.right, (y + rh).min(cr.bottom)), b);
                 DeleteObject(b);
@@ -324,10 +333,10 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
                 let of = SelectObject(dc, f_big);
-                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), list_dim(), 0.5), DT_CENTER);
                 SelectObject(dc, f_txt);
                 let msg = if SEARCHING.with_borrow(|s| s.is_some()) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空") };
-                text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
+                text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), list_dim(), DT_CENTER);
                 SelectObject(dc, of);
                 DeleteObject(f_big);
                 DeleteObject(f_txt);
@@ -348,7 +357,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let row_r = rc(0, r.top, cr.right, r.bottom);
-            let stripe = if i % 2 == 1 { mix(listbg(), pal().text, 0.03) } else { listbg() }; // every other row a shade lighter
+            let stripe = if i % 2 == 1 { mix(listbg(), list_text(), if wxp::on() { 0.025 } else { 0.03 }) } else { listbg() }; // every other row a shade lighter
             let b = CreateSolidBrush(stripe);
             FillRect(dc, &row_r, b);
             DeleteObject(b);
@@ -358,8 +367,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
                 SetBkMode(dc, TRANSPARENT as i32);
                 let of = SelectObject(dc, FONTS.get().0 as HFONT);
-                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
-                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
+                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), list_sel(), DT_LEFT);
+                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), mix(listbg(), list_text(), 0.12), 0);
                 SelectObject(dc, of);
                 return CDRF_SKIPDEFAULT as isize;
             }
@@ -369,9 +378,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let pill = rc(sc(8), r.top + sc(1), cr.right - sc(8), r.bottom - sc(1));
             let lit = sel && focus; // the selection: solid accent with white text while the list has the focus, like Finder
             let bg = match (sel, focus) {
-                (true, true) => if hot { mix(pal().accent, 0xFFFFFF, 0.08) } else { pal().accent },
-                (true, false) => mix(listbg(), pal().text, 0.12),
-                _ if hot => mix(stripe, pal().text, 0.05),
+                (true, true) => if hot { mix(list_sel(), 0xFFFFFF, 0.08) } else { list_sel() },
+                (true, false) => mix(listbg(), list_text(), 0.12),
+                _ if hot => mix(stripe, list_sel(), if wxp::on() { 0.10 } else { 0.05 }),
                 _ => stripe,
             };
             if bg != stripe { fill(dc, pill, bg, sc(8)); }
@@ -401,9 +410,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), if lit { 0xFFFFFF } else if cut { mix(pal().text, listbg(), 0.45) } else { pal().text }, DT_LEFT);
+            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), if lit { 0xFFFFFF } else if cut { mix(list_text(), listbg(), 0.45) } else { list_text() }, DT_LEFT);
             SelectObject(dc, f_det as HFONT);
-            let dim = if lit { mix(0xFFFFFF, pal().accent, 0.25) } else if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
+            let dim = if lit { mix(0xFFFFFF, list_sel(), 0.25) } else if sel { mix(list_dim(), list_text(), 0.45) } else { list_dim() };
             text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
             let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
             text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
@@ -470,7 +479,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     let b = CreateSolidBrush(listbg());
                     FillRect(dc, &r, b);
                     DeleteObject(b);
-                    fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), mix(listbg(), pal().text, 0.12), 0);
+                    fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), mix(listbg(), list_text(), 0.12), 0);
                     let mut buf = [0u16; 128];
                     let mut it: HDITEMW = std::mem::zeroed();
                     it.mask = HDI_TEXT;
@@ -483,7 +492,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     let of = SelectObject(dc, f);
                     SetBkMode(dc, TRANSPARENT as i32);
                     let align = if i == 3 { DT_RIGHT } else { DT_LEFT }; // the size column is right-aligned like its numbers
-                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + sc(10), r.top, r.right - sc(12), r.bottom), if sorted { pal().text } else { pal().dim }, align);
+                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + sc(10), r.top, r.right - sc(12), r.bottom), if sorted { list_text() } else { list_dim() }, align);
                     SelectObject(dc, of);
                     DeleteObject(f);
                     CDRF_SKIPDEFAULT as isize
@@ -513,7 +522,7 @@ thread_local! {
 }
 
 /// Height of the toolbar on top (tabs: n), the tab row under it only with two or more tabs.
-pub fn chrome_h(n: usize) -> i32 { sc(TOOL_H) + if n > 1 { sc(TABS_H) } else { 0 } }
+pub fn chrome_h(n: usize) -> i32 { if wxp::on() { sc(wxp::CHROME_H) } else { sc(TOOL_H) + if n > 1 { sc(TABS_H) } else { 0 } } }
 
 fn layout(cw: i32, n: usize) -> Layout {
     let bs = sc(34);
@@ -583,9 +592,10 @@ pub unsafe fn nc_hit(h: HWND, lp: LPARAM, def: LRESULT) -> LRESULT {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     let (fx, fy) = frame();
+    let cap_h = if wxp::on() { sc(wxp::TITLE_H) } else { sc(TOOL_H) };
     (if IsZoomed(h) == 0 && pt.y < fy {
         if pt.x < fx * 2 { HTTOPLEFT } else if pt.x >= cr.right - fx * 2 { HTTOPRIGHT } else { HTTOP }
-    } else if pt.y < sc(TOOL_H) { HTCAPTION } else { HTCLIENT }) as LRESULT
+    } else if pt.y < cap_h { HTCAPTION } else { HTCLIENT }) as LRESULT
 }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
@@ -609,9 +619,14 @@ pub fn place_edit(chrome: HWND) {
         if edit.is_null() { return; }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(chrome, &mut r);
-        let p = layout(r.right, 1).pill;
         let eh = sc(20);
-        MoveWindow(edit, p.left + sc(36), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(36) - sc(42)).max(0), eh, 1); // the copy button at the right end
+        if wxp::on() {
+            let p = wxp::chrome_layout(r.right, 1).edit;
+            MoveWindow(edit, p.left + sc(10), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(20)).max(0), eh, 1);
+        } else {
+            let p = layout(r.right, 1).pill;
+            MoveWindow(edit, p.left + sc(36), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(36) - sc(42)).max(0), eh, 1); // the copy button at the right end
+        }
         if GetFocus() != edit { ShowWindow(edit, SW_HIDE); }
     }
 }
@@ -730,13 +745,25 @@ unsafe fn paint_chrome(hwnd: HWND) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
+    let hot = HOT.get();
+    if wxp::on() {
+        let zoomed = IsZoomed(GetParent(hwnd)) != 0;
+        let focused = !edit.is_null() && GetFocus() == edit;
+        wxp::paint_chrome(dc, cr, &labels, active, can_back, can_fwd, thumbs, focused, zoomed, hot);
+        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let base = listbg();
     let bg = CreateSolidBrush(base);
     FillRect(dc, &cr, bg);
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT as i32);
     let l = layout(cr.right, labels.len());
-    let hot = HOT.get();
     let (f_txt, f_title, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(15, 700, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT, font(11, 400, winrust_common::style::icon_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
 
@@ -851,19 +878,21 @@ pub unsafe fn paint_status(h: HWND) {
     let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    let x0 = if NAV_ON.get() { sc(NAV_W) } else { 0 };
+    let x0 = if NAV_ON.get() { sc(if wxp::on() { wxp::NAV_W } else { NAV_W }) } else { 0 };
     let strip = rc(x0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
-    if strip.right <= strip.left || strip.bottom <= strip.top { EndPaint(h, &ps); return; }
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
+    if !wxp::on() && (strip.right <= strip.left || strip.bottom <= strip.top) { EndPaint(h, &ps); return; }
+    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
     let old = SelectObject(dc, bmp);
-    let base = listbg();
-    let b = CreateSolidBrush(base);
-    FillRect(dc, &strip, b);
-    DeleteObject(b);
-    let line = mix(base, pal().text, 0.08);
-    fill(dc, rc(strip.left, strip.top, strip.right, strip.top + 1), line, 0);
-    let path_row = rc(strip.left, strip.top, strip.right, strip.top + sc(PATH_H));
-    fill(dc, rc(strip.left, path_row.bottom, strip.right, path_row.bottom + 1), line, 0);
+    if !wxp::on() {
+        let base = listbg();
+        let b = CreateSolidBrush(base);
+        FillRect(dc, &strip, b);
+        DeleteObject(b);
+        let line = mix(base, pal().text, 0.08);
+        fill(dc, rc(strip.left, strip.top, strip.right, strip.top + 1), line, 0);
+        let path_row = rc(strip.left, strip.top, strip.right, strip.top + sc(PATH_H));
+        fill(dc, rc(strip.left, path_row.bottom, strip.right, path_row.bottom + 1), line, 0);
+    }
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             // selected count and the total size of the selected files
@@ -881,6 +910,31 @@ pub unsafe fn paint_status(h: HWND) {
     let mut crumbs = vec![];
     if let Some((n, sel, bytes, dir)) = snap {
         SetBkMode(dc, TRANSPARENT as i32);
+        let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", s);
+        let mut line = match (sel, bytes) {
+            (0, _) => items_text(n),
+            (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
+            (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
+        };
+        let free = free_space(&dir);
+        if free > 0 {
+            line = format!("{line}, {}", tf!("свободно {}", "{} available", ja: "空き {}", pt: "{} disponíveis", zh: "可用 {}", size_text(free)));
+        }
+        let line = crate::jobs::status_text().unwrap_or(line);
+
+        if wxp::on() {
+            wxp::paint_main(dc, cr, x0, &dir, &mut crumbs, crumbs_of(&dir), &line);
+            CRUMBS.set(crumbs);
+            BitBlt(wdc, x0, sc(wxp::CHROME_H), cr.right - x0, cr.bottom - sc(wxp::CHROME_H), dc, x0, sc(wxp::CHROME_H), SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            EndPaint(h, &ps);
+            return;
+        }
+
+        let base = listbg();
+        let path_row = rc(strip.left, strip.top, strip.right, strip.top + sc(PATH_H));
         let (f_txt, f_glyph) = (font(12, 400, ui_face()) as HFONT, font(12, 400, winrust_common::style::icon_face()) as HFONT);
         let of = SelectObject(dc, f_txt);
         // path bar: each part with a folder sign (a drive sign for the first), "›" between them
@@ -907,18 +961,6 @@ pub unsafe fn paint_status(h: HWND) {
                 x += chev;
             }
         }
-        // the count, centred: "7 itens, 135 GB disponíveis" (a copy or a packing in progress takes its place)
-        let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", s);
-        let mut line = match (sel, bytes) {
-            (0, _) => items_text(n),
-            (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
-            (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
-        };
-        let free = free_space(&dir);
-        if free > 0 {
-            line = format!("{line}, {}", tf!("свободно {}", "{} available", ja: "空き {}", pt: "{} disponíveis", zh: "可用 {}", size_text(free)));
-        }
-        let line = crate::jobs::status_text().unwrap_or(line);
         SelectObject(dc, f_txt);
         text(dc, &line, rc(strip.left + sc(12), path_row.bottom, strip.right - sc(12), strip.bottom), pal().dim, DT_CENTER);
         SelectObject(dc, of);
@@ -936,12 +978,33 @@ pub unsafe fn paint_status(h: HWND) {
 pub unsafe fn status_dirty(h: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
+    let strip = if wxp::on() {
+        rc(0, sc(wxp::CHROME_H), cr.right, cr.bottom)
+    } else {
+        rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom)
+    };
     InvalidateRect(h, &strip, 0);
 }
 
-/// A click in the window itself (the path bar): the part's folder opens. True when it was on one.
+pub unsafe fn main_hover(h: HWND, cw: i32, x: i32, y: i32) {
+    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+    TrackMouseEvent(&mut tme);
+    CRUMBS.with_borrow(|c| wxp::main_hover(h, cw, x, y, c));
+}
+
+pub unsafe fn main_leave(h: HWND) {
+    wxp::main_leave(h);
+}
+
+/// A click in the window itself (the path bar, or right XP tasks panel in Super WXP). True when it was on one.
 pub unsafe fn status_click(h: HWND, x: i32, y: i32) -> bool {
+    if wxp::on() {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut cr);
+        if CRUMBS.with_borrow(|c| wxp::main_click(h, cr.right, x, y, c)) {
+            return true;
+        }
+    }
     match crumb_at(x, y) {
         Some(i) => { PostMessageW(h, WM_UI, 21, i as isize); true }
         None => false,
@@ -952,10 +1015,15 @@ pub unsafe fn status_click(h: HWND, x: i32, y: i32) -> bool {
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-    let layout_now = || {
+    let hit_at = |x: i32, y: i32| -> i32 {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        layout(r.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())))
+        let n = ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len()));
+        if wxp::on() {
+            wxp::chrome_hit(&wxp::chrome_layout(r.right, n), x, y)
+        } else {
+            hit(&layout(r.right, n), x, y)
+        }
     };
     match m {
         WM_PAINT => paint_chrome(h),
@@ -968,19 +1036,20 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let mut pt = POINT { x, y };
             ScreenToClient(h, &mut pt);
             let (_, fy) = frame();
+            let cap_h = if wxp::on() { sc(wxp::TITLE_H) } else { sc(TOOL_H) };
             let on_title = inside(&TITLE_R.get(), pt.x, pt.y) || (!ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit)).is_null() && GetFocus() == ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit)));
-            if (IsZoomed(GetParent(h)) == 0 && pt.y < fy) || (pt.y < sc(TOOL_H) && hit(&layout_now(), pt.x, pt.y) == NONE && !on_title) {
+            if (IsZoomed(GetParent(h)) == 0 && pt.y < fy) || (pt.y < cap_h && hit_at(pt.x, pt.y) == NONE && !on_title) {
                 return HTTRANSPARENT as LRESULT;
             }
             return HTCLIENT as LRESULT;
         }
         WM_LBUTTONUP => {
             // a window button acts on release over it, like Windows'
-            let k = hit(&layout_now(), x, y);
+            let k = hit_at(x, y);
             if (CAP..CAP + 3).contains(&k) && PRESS.get().0 == k { cap_click(GetParent(h), k); }
         }
         WM_MOUSEMOVE => {
-            let k = hit(&layout_now(), x, y);
+            let k = hit_at(x, y);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             if HOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
@@ -990,10 +1059,9 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
-            let l = layout_now();
-            let k = hit(&l, x, y);
+            let k = hit_at(x, y);
             if k == NONE {
-                if inside(&TITLE_R.get(), x, y) {
+                if !wxp::on() && inside(&TITLE_R.get(), x, y) {
                     // the folder name: type a path
                     let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
                     SetFocus(edit);
@@ -1024,7 +1092,15 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 _ => {}
             }
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), VIEW => (8, 0), PLUS | NEWTAB => (3, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0),
+                wxp::NEW_FOLDER => (15, 0),
+                wxp::UNDO_CMD => (16, 0),
+                wxp::UP => (6, 0),
+                wxp::RELOAD => (7, 0),
+                BACK => (4, 0),
+                FWD => (5, 0),
+                VIEW => (8, 0),
+                PLUS | NEWTAB => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
@@ -1032,13 +1108,26 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
             // edit got / lost focus: shown only while typing (the folder name otherwise)
-            ShowWindow(lp as HWND, if (wp >> 16) == 0x0100 { SW_SHOW } else { SW_HIDE });
+            if lp as HWND == ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit)) {
+                ShowWindow(lp as HWND, if (wp >> 16) == 0x0100 { SW_SHOW } else { SW_HIDE });
+            }
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_CTLCOLOREDIT => {
-            // the address box: the text colour on the pill's colour
             let dc = wp as HDC;
-            SetTextColor(dc, pal().text);
+            if wxp::on() && lp as HWND == NAVSEARCH.get() as HWND {
+                let c = winrust_common::style::rgb(44, 131, 233);
+                SetTextColor(dc, 0xFFFFFF);
+                SetBkColor(dc, c);
+                let (old_c, old_b) = SBRUSH.get();
+                if old_c != c || old_b == 0 {
+                    if old_b != 0 { DeleteObject(old_b as _); }
+                    SBRUSH.set((c, CreateSolidBrush(c) as isize));
+                }
+                return SBRUSH.get().1;
+            }
+            // the address box: the text colour on the pill's colour
+            SetTextColor(dc, list_text());
             SetBkColor(dc, pill());
             if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
             return BRUSH.get();
@@ -1144,7 +1233,9 @@ pub fn nav_search_init(nav: HWND) {
     unsafe {
         let e = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, nav, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
         SendMessageW(e, WM_SETFONT, font(13, 400, ui_face()) as usize, 1);
-        SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, 1, w(t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索")).as_ptr() as isize);
+        if !wxp::on() {
+            SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, 1, w(t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索")).as_ptr() as isize);
+        }
         SetWindowSubclass(e, Some(search_sub), 1, 0);
         NAVSEARCH.set(e as isize);
     }
@@ -1168,7 +1259,23 @@ unsafe extern "system" fn search_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _i
         return 0; // WM_CHAR swallowed so there is no beep
     }
     if m == WM_CHAR && wp == 0x7F { delete_word(h); return 0; }
-    DefSubclassProc(h, m, wp, lp)
+    let r = DefSubclassProc(h, m, wp, lp);
+    if m == WM_PAINT && wxp::on() && GetWindowTextLengthW(h) == 0 {
+        let dc = GetDC(h);
+        if !dc.is_null() {
+            let mut rc_c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(h, &mut rc_c);
+            rc_c.left += sc(2);
+            let f = font(12, 400, ui_face()) as HFONT;
+            let of = SelectObject(dc, f);
+            SetBkMode(dc, TRANSPARENT as i32);
+            text(dc, t!("Поиск...", "Search anything", ja: "検索...", pt: "Buscar...", zh: "搜索..."), rc_c, winrust_common::style::rgb(220, 238, 255), DT_LEFT);
+            SelectObject(dc, of);
+            DeleteObject(f);
+            ReleaseDC(h, dc);
+        }
+    }
+    r
 }
 
 pub fn nav_path(i: usize) -> Option<PathBuf> {
@@ -1187,12 +1294,35 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let nav = NAVWND.get() as HWND;
     let on = cw > sc(760);
     NAV_ON.set(on);
+    let s = NAVSEARCH.get() as HWND;
+    if wxp::on() {
+        let nw = if on { sc(wxp::NAV_W) } else { 0 };
+        let rw = if cw >= sc(920) { sc(wxp::RIGHT_W) } else { 0 };
+        let top = sc(wxp::CHROME_H);
+        let crumb = sc(wxp::CRUMB_H);
+        let status = sc(wxp::STATUS_H);
+        MoveWindow(chrome, 0, 0, cw, top, 1);
+        MoveWindow(nav, 0, top, nw, (ch - top).max(0), 1);
+        if !s.is_null() {
+            if GetParent(s) != chrome { SetParent(s, chrome); }
+            let sb = wxp::search_rect(cw);
+            let eh = sc(18);
+            MoveWindow(s, sb.left + sc(28), (sb.top + sb.bottom - eh) / 2, (sb.right - sb.left - sc(36)).max(0), eh, 1);
+            ShowWindow(s, SW_SHOW);
+        }
+        MoveWindow(list, nw, top + crumb, (cw - nw - rw).max(0), (ch - top - crumb - status).max(0), 1);
+        fit_columns(list);
+        InvalidateRect(chrome, ptr::null(), 0);
+        let main = GetParent(chrome);
+        if !main.is_null() { status_dirty(main); }
+        return;
+    }
     let nw = if on { sc(NAV_W) } else { 0 };
     let (top, status) = (chrome_h(n), sc(STATUS_H));
     let h = (ch - top - status).max(0);
     MoveWindow(nav, 0, 0, nw, ch, 1);
-    let s = NAVSEARCH.get() as HWND;
     if !s.is_null() {
+        if GetParent(s) != nav { SetParent(s, nav); }
         let b = search_box(nw);
         let eh = sc(18);
         MoveWindow(s, b.left + sc(30), (b.top + b.bottom - eh) / 2, (b.right - sc(10) - b.left - sc(30)).max(0), eh, 1);
@@ -1208,6 +1338,12 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
 
 /// Item under y (None over headings or empty space).
 fn nav_hit(y: i32) -> Option<usize> {
+    if wxp::on() {
+        return NAV.with_borrow(|n| {
+            let flags: Vec<(bool, bool)> = n.iter().map(|it| (it.path.as_os_str().is_empty(), it.cap.is_some())).collect();
+            wxp::nav_hit(y, &flags)
+        });
+    }
     let mut top = sc(TOOL_H);
     NAV.with_borrow(|n| {
         for (i, it) in n.iter().enumerate() {
@@ -1230,6 +1366,24 @@ unsafe fn paint_nav(hwnd: HWND) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
     let old = SelectObject(dc, bmp);
+    SetBkMode(dc, TRANSPARENT as i32);
+    if wxp::on() {
+        let cur = ST.with(|c| c.try_borrow().ok().map(|s| s.dir.to_string_lossy().to_lowercase())).unwrap_or_default();
+        NAV.with_borrow(|n| {
+            let items: Vec<(String, String, &'static str, Option<(u64, u64)>)> = n
+                .iter()
+                .map(|it| (it.title.clone(), it.path.to_string_lossy().into_owned(), it.glyph, it.cap))
+                .collect();
+            wxp::paint_nav(dc, cr, &cur, NAVHOT.get(), &items);
+        });
+        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let bg = CreateSolidBrush(listbg());
     FillRect(dc, &cr, bg);
     DeleteObject(bg);
@@ -1237,7 +1391,6 @@ unsafe fn paint_nav(hwnd: HWND) {
     let pb = panel_bg();
     fill(dc, panel, mix(pb, pal().text, 0.08), sc(22));
     fill(dc, grow(&panel, -1), pb, sc(21));
-    SetBkMode(dc, TRANSPARENT as i32);
     let hot = NAVHOT.get();
     let (f_txt, f_head, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(11, 600, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT, font(10, 400, ui_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
@@ -1307,6 +1460,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_NCHITTEST => {
+            if wxp::on() { return HTCLIENT as LRESULT; }
             // the top of the pane, beside the toolbar, moves the window like it
             let mut pt = POINT { x, y };
             ScreenToClient(h, &mut pt);
