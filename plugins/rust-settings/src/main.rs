@@ -95,6 +95,7 @@ enum Op {
     Bt,     // Bluetooth radio
     Air,    // airplane mode
     UiLang, // the language of every WinRust program
+    WxpGroup, // group taskbar windows (Super WXP only)
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -476,6 +477,10 @@ fn mic_muted() -> Option<bool> {
     audio::muted(true)
 }
 
+fn wxp_group_on() -> Option<bool> {
+    Some(winrust_common::style::wxp_group())
+}
+
 /// Lit bars (1..=4) for a WLAN signal quality (0..=100).
 fn bars(q: u32) -> u32 {
     match q {
@@ -705,16 +710,33 @@ fn pages() -> Vec<Page> {
         Page { title: t!("Центр обновления", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新").into(), rows: wu_rows() },
         Page {
             title: t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化").into(),
-            rows: vec![
-                Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言").into(), lang_text, Op::UiLang),
-                head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")),
-                Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
-                head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观")),
-                toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
-                toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
-                toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果"), PERSONALIZE, "EnableTransparency", 1, 1),
-                toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
-            ],
+            rows: {
+                let mut pers_rows = vec![
+                    Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言").into(), lang_text, Op::UiLang),
+                    head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")),
+                    Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
+                    head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观")),
+                    toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
+                    toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
+                    toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果"), PERSONALIZE, "EnableTransparency", 1, 1),
+                    toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
+                ];
+                if wxp::on() {
+                    pers_rows.push(head("Super WXP"));
+                    pers_rows.push(Row::Switch(
+                        t!(
+                            "Группировать окна на панели задач",
+                            "Group taskbar windows",
+                            ja: "タスクバーのウィンドウをグループ化",
+                            pt: "Agrupar janelas na barra de tarefas",
+                            zh: "合并任务栏窗口"
+                        ).into(),
+                        wxp_group_on,
+                        Op::WxpGroup,
+                    ));
+                }
+                pers_rows
+            },
         },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于").into(),
@@ -1375,6 +1397,7 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         }
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
         Op::Pac => unsafe { open_prompt(_hwnd, Prompt::Proxy(true)) },
+        Op::WxpGroup => winrust_common::style::set_wxp_group(!winrust_common::style::wxp_group()),
         _ => {}
     }
 }
@@ -1750,6 +1773,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
+            APP.with_borrow_mut(|a| a.pages = pages());
+            clamp_scroll(hwnd, 0);
             frame(hwnd);
             InvalidateRect(hwnd, null(), 0);
             return 0;

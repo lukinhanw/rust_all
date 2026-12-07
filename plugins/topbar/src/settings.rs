@@ -57,6 +57,7 @@ pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
     place(bar);
     crate::roundmax::sync();
+    refresh_buttons();
     if moved {
         bar_anim(bar);
     }
@@ -95,9 +96,9 @@ pub(crate) unsafe fn theme_page() {
 }
 
 pub(crate) unsafe fn bar_page() {
-    use i18n::style::{self as st, Side};
+    use i18n::style::{self as st, Side, Style};
     let sides = [Side::Bottom, Side::Left, Side::Right];
-    let items = vec![
+    let mut items = vec![
         back(),
         fly::MItem::head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置")).sep(),
         fly::MItem::new(t!("Снизу", "Bottom", ja: "下", pt: "Embaixo", zh: "底部")).on(st::side() == Side::Bottom),
@@ -112,17 +113,42 @@ pub(crate) unsafe fn bar_page() {
         fly::MItem::new(t!("Кнопки слева, как в Windows 10", "Buttons on the left, like Windows 10", ja: "ボタンを左に配置 (Windows 10 風)", pt: "Botões à esquerda, como no Windows 10", zh: "按钮靠左，如同 Windows 10")).on(st::align_left()),
         fly::MItem::new(t!("Alt+Tab: только этот монитор", "Alt+Tab: this monitor only", ja: "Alt+Tab: このモニターのみ", pt: "Alt+Tab: somente este monitor", zh: "Alt+Tab：仅限此显示器")).on(st::alttab_per_monitor()),
         fly::MItem::new(t!("Окна прилипают к краям и друг к другу", "Windows stick to edges and each other", ja: "ウィンドウを端やほかのウィンドウに吸着", pt: "Janelas grudam nas bordas e umas nas outras", zh: "窗口吸附到屏幕边缘和其他窗口")).on(crate::stick()),
-        fly::MItem::new(t!("Развёрнутые окна со скруглёнными углами", "Maximized windows with round corners", ja: "最大化したウィンドウも角を丸く", pt: "Janelas maximizadas com cantos redondos", zh: "最大化窗口保留圆角")).on(crate::roundmax::on()),
-        fly::MItem::head(t!("Увеличение значков дока", "Dock icon magnification", ja: "ドックのアイコン拡大", pt: "Ampliação dos ícones do dock", zh: "停靠栏图标放大")),
-        fly::MItem::new(t!("Выкл.", "Off", ja: "オフ", pt: "Desligada", zh: "关闭")).on(crate::mag::level() == 0),
-        fly::MItem::new(t!("Слабое", "Small", ja: "小", pt: "Pequena", zh: "小")).on(crate::mag::level() == 1),
-        fly::MItem::new(t!("Среднее", "Medium", ja: "中", pt: "Média", zh: "中")).on(crate::mag::level() == 2),
-        fly::MItem::new(t!("Сильное", "Large", ja: "大", pt: "Grande", zh: "大")).on(crate::mag::level() == 3),
-        fly::MItem::head(t!("Размер значков дока", "Dock icon size", ja: "ドックのアイコンサイズ", pt: "Tamanho dos ícones do dock", zh: "停靠栏图标大小")),
-        fly::MItem::new(t!("Меньше", "Smaller", ja: "小さく", pt: "Menor", zh: "较小")).on(crate::dock_icons() == 0),
-        fly::MItem::new(t!("Стандартный", "Default", ja: "標準", pt: "Padrão", zh: "默认")).on(crate::dock_icons() == 1),
-        fly::MItem::new(t!("Больше", "Larger", ja: "大きく", pt: "Maior", zh: "较大")).on(crate::dock_icons() == 2),
     ];
+    let is_dock = style() == Style::Dock;
+    let roundmax_idx = if is_dock {
+        let idx = items.len();
+        items.push(fly::MItem::new(t!("Развёрнутые окна со скруглёнными углами", "Maximized windows with round corners", ja: "最大化したウィンドウも角を丸く", pt: "Janelas maximizadas com cantos redondos", zh: "最大化窗口保留圆角")).on(crate::roundmax::on()));
+        Some(idx)
+    } else {
+        None
+    };
+    let wxp_grp_idx = if style() == Style::SuperWxp {
+        let idx = items.len();
+        items.push(fly::MItem::new(t!("Группировать окна на панели", "Group taskbar windows", ja: "タスクバーのウィンドウをグループ化", pt: "Agrupar janelas na barra de tarefas", zh: "合并任务栏上的窗口")).on(st::wxp_group()));
+        Some(idx)
+    } else {
+        None
+    };
+    let (mag0, sz0) = if is_dock {
+        items.push(fly::MItem::head(t!("Увеличение значков дока", "Dock icon magnification", ja: "ドックのアイコン拡大", pt: "Ampliação dos ícones do dock", zh: "停靠栏图标放大")));
+        let m0 = items.len();
+        items.extend([
+            fly::MItem::new(t!("Выкл.", "Off", ja: "オフ", pt: "Desligada", zh: "关闭")).on(crate::mag::level() == 0),
+            fly::MItem::new(t!("Слабое", "Small", ja: "小", pt: "Pequena", zh: "小")).on(crate::mag::level() == 1),
+            fly::MItem::new(t!("Среднее", "Medium", ja: "中", pt: "Média", zh: "中")).on(crate::mag::level() == 2),
+            fly::MItem::new(t!("Сильное", "Large", ja: "大", pt: "Grande", zh: "大")).on(crate::mag::level() == 3),
+        ]);
+        items.push(fly::MItem::head(t!("Размер значков дока", "Dock icon size", ja: "ドックのアイコンサイズ", pt: "Tamanho dos ícones do dock", zh: "停靠栏图标大小")));
+        let s0 = items.len();
+        items.extend([
+            fly::MItem::new(t!("Меньше", "Smaller", ja: "小さく", pt: "Menor", zh: "较小")).on(crate::dock_icons() == 0),
+            fly::MItem::new(t!("Стандартный", "Default", ja: "標準", pt: "Padrão", zh: "默认")).on(crate::dock_icons() == 1),
+            fly::MItem::new(t!("Больше", "Larger", ja: "大きく", pt: "Maior", zh: "较大")).on(crate::dock_icons() == 2),
+        ]);
+        (Some(m0), Some(s0))
+    } else {
+        (None, None)
+    };
     gear_page("\u{E8A1}", t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), t!("Где она, какого размера и как себя ведёт", "Where it sits, its size and behavior", ja: "配置場所、サイズ、動作", pt: "Onde fica, seu tamanho e comportamento", zh: "其位置、大小和行为"), items, move |i| {
         match i {
             2..=4 => st::set_side(sides[i - 2]),
@@ -131,12 +157,13 @@ pub(crate) unsafe fn bar_page() {
             11 => st::set_align_left(!st::align_left()),
             12 => st::set_alttab_per_monitor(!st::alttab_per_monitor()),
             13 => crate::set_stick(!crate::stick()),
-            14 => crate::roundmax::set_on(!crate::roundmax::on()),
-            16..=19 => crate::mag::set_level((i - 16) as u8), // the dock window resizes for the room the icons need
-            21..=23 => crate::set_dock_icons((i - 21) as u8), // a new size: the icons load again at it (cached per size)
+            _ if Some(i) == roundmax_idx => crate::roundmax::set_on(!crate::roundmax::on()),
+            _ if Some(i) == wxp_grp_idx => st::set_wxp_group(!st::wxp_group()),
+            _ if mag0.is_some_and(|m| (m..m + 4).contains(&i)) => crate::mag::set_level((i - mag0.unwrap()) as u8), // the dock window resizes for the room the icons need
+            _ if sz0.is_some_and(|s| (s..s + 3).contains(&i)) => crate::set_dock_icons((i - sz0.unwrap()) as u8), // a new size: the icons load again at it (cached per size)
             _ => return style_menu(),
         }
-        relook(i != 12 && i != 13 && i != 14);
+        relook(i != 12 && i != 13 && Some(i) != roundmax_idx && Some(i) != wxp_grp_idx);
         bar_page();
     });
 }

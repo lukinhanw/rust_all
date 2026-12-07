@@ -254,6 +254,8 @@ thread_local! {
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows in the order they appeared (preview arrows swap two)
+    static BAR_SLOTS: RefCell<Vec<SlotId>> = const { RefCell::new(Vec::new()) }; // unified left-to-right button order (pins + open windows)
+    static BAR_DRAG: Cell<Option<BarDrag>> = const { Cell::new(None) };
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
@@ -1409,23 +1411,24 @@ fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) -> String {
 fn refresh_buttons() {
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
-    let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut() }];
-    PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut() })));
+    let mut raw_slots: Vec<(SlotId, Btn)> = PINS.with_borrow(|pins| {
+        pins.iter()
+            .enumerate()
+            .map(|(i, p)| (pin_slot_id(p, i), Btn { pin: Some(i), wins: vec![], icon: null_mut() }))
+            .collect()
+    });
     let explorer = file_explorer_exe();
     let explorer_pinned = PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
-    // EnumWindows lists by z-order, so clicking a window would jump its button and its preview to the front: keep the
-    // order the windows first appeared in (the arrows on a preview card are the only way to change it)
     let order = ORDER.with_borrow_mut(|o| {
         o.retain(|w| wins.contains(w));
         o.extend(wins.iter().filter(|w| !o.contains(w)).copied().collect::<Vec<_>>());
         o.clone()
     });
-    let mut keys: Vec<String> = vec![String::new(); btns.len()]; // keys[i] belongs to btns[i]; "" matches nothing
+    let ungrouped = style() == i18n::style::Style::SuperWxp && !i18n::style::wxp_group();
+    let mut keys: Vec<String> = vec![String::new(); raw_slots.len()];
     for w in order {
         let raw = unsafe { exe_of(w) };
         let exe = as_pinned_exe(&raw, &explorer, explorer_pinned);
-        // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin or window without one
-        // takes any window of its exe
         let pin = PINS.with_borrow(|p| {
             let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].target.is_empty() && p[i].target == exe).collect();
             if mine.is_empty() {
@@ -1435,21 +1438,38 @@ fn refresh_buttons() {
             mine.iter().copied().find(|&i| !id.is_empty() && p[i].aumid == id).or_else(|| mine.iter().copied().find(|&i| id.is_empty() || p[i].aumid.is_empty()))
         });
         if let Some(i) = pin {
-            btns[1 + i].wins.push(w);
+            if !ungrouped || raw_slots[i].1.wins.is_empty() {
+                raw_slots[i].1.wins.push(w);
+            } else {
+                raw_slots.push((SlotId::Win(w as usize), Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 } }));
+                keys.push(String::new());
+            }
             continue;
         }
-        // windows of one app share a button (a click then offers the list); generic hosts (Store apps, java...) stay apart (#90)
-        // the window's own AppUserModelID is part of the key: a web app installed from Brave runs as brave.exe too (#118, #117)
+        if ungrouped || raw.is_empty() || is_host(&raw) {
+            raw_slots.push((SlotId::Win(w as usize), Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 } }));
+            keys.push(String::new());
+            continue;
+        }
         let key = format!("{raw}|{}", unsafe { win_meta(w).0 });
-        let same = (!raw.is_empty() && !is_host(&raw)).then(|| keys.iter().position(|k| *k == key)).flatten();
+        let same = keys.iter().position(|k| *k == key);
         match same {
-            Some(i) => btns[i].wins.push(w),
+            Some(i) => raw_slots[i].1.wins.push(w),
             None => {
-                btns.push(Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 } });
+                raw_slots.push((SlotId::App(key.clone()), Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 } }));
                 keys.push(key);
             }
         }
     }
+    let present: Vec<SlotId> = raw_slots.iter().map(|(id, _)| id.clone()).collect();
+    let ordered_ids = BAR_SLOTS.with_borrow_mut(|slots| {
+        sync_slots(slots, &present);
+        slots.clone()
+    });
+    raw_slots.sort_by_key(|(id, _)| ordered_ids.iter().position(|x| x == id).unwrap_or(usize::MAX));
+
+    let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut() }];
+    btns.extend(raw_slots.into_iter().map(|(_, b)| b));
     BTNS.set(btns);
 }
 
@@ -1672,6 +1692,113 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     let n = BTNS.with_borrow(|b| b.len()) as i32 + lead();
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
     if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else if i < lead() { [SEARCH, TASKVIEW][i as usize] } else { i - lead() }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SlotId {
+    Pin(String),
+    App(String),
+    Win(usize),
+}
+
+fn pin_slot_id(p: &Pin, idx: usize) -> SlotId {
+    let s = wstr_of(&p.lnk).to_lowercase();
+    SlotId::Pin(if s.is_empty() { format!("pin:{idx}") } else { s })
+}
+
+fn sync_slots(slots: &mut Vec<SlotId>, present: &[SlotId]) {
+    slots.retain(|id| present.contains(id));
+    for id in present {
+        if !slots.contains(id) {
+            slots.push(id.clone());
+        }
+    }
+}
+
+fn move_slot(slots: &mut Vec<SlotId>, src: usize, dst: usize) -> bool {
+    if src == dst || src >= slots.len() || dst >= slots.len() {
+        return false;
+    }
+    let item = slots.remove(src);
+    slots.insert(dst, item);
+    true
+}
+
+#[derive(Clone, Copy)]
+struct BarDrag {
+    btn: usize,
+    start: i32,
+    moved: bool,
+}
+
+pub(crate) fn dragging_btn() -> Option<usize> {
+    BAR_DRAG.get().filter(|d| d.moved).map(|d| d.btn)
+}
+
+fn drag_step(bounds: &[(usize, i32, i32)], cur: usize, pos: i32, min_idx: usize, max_idx: usize) -> usize {
+    if cur < max_idx {
+        if let Some(&(_, l, r)) = bounds.iter().find(|&&(i, _, _)| i == cur + 1) {
+            if pos > (l + r) / 2 {
+                return cur + 1;
+            }
+        }
+    }
+    if cur > min_idx {
+        if let Some(&(_, l, r)) = bounds.iter().find(|&&(i, _, _)| i == cur - 1) {
+            if pos < (l + r) / 2 {
+                return cur - 1;
+            }
+        }
+    }
+    cur
+}
+
+unsafe fn btn_bounds(hwnd: HWND) -> Vec<(usize, i32, i32)> {
+    let mut r: RECT = zeroed();
+    GetClientRect(hwnd, &mut r);
+    if wxp_bar() {
+        return wxp::layout(r.right).btns.into_iter().map(|(i, l, rt, _)| (i, l, rt)).collect();
+    }
+    let l = layout(if vert() { r.bottom } else { r.right });
+    if dock() {
+        return mag::now(&l).into_iter().enumerate().skip(1).map(|(i, (lx, w, _))| (i, lx.round() as i32, (lx + w).round() as i32)).collect();
+    }
+    let count = BTNS.with_borrow(|b| b.len());
+    (1..count).map(|i| {
+        let x = l.x0 + (lead() + i as i32) * (l.bw + l.gap);
+        (i, x, x + l.bw)
+    }).collect()
+}
+
+unsafe fn move_bar_btn(src: usize, dst: usize) -> bool {
+    let (Some(s), Some(d)) = (src.checked_sub(1), dst.checked_sub(1)) else { return false };
+    let moved = BAR_SLOTS.with_borrow_mut(|slots| move_slot(slots, s, d));
+    if moved {
+        refresh_buttons();
+    }
+    moved
+}
+
+unsafe fn persist_pin_order_from_slots() {
+    let pin_keys: Vec<String> = BAR_SLOTS.with_borrow(|slots| {
+        slots.iter().filter_map(|s| match s {
+            SlotId::Pin(k) => Some(k.clone()),
+            _ => None,
+        }).collect()
+    });
+    let changed = PINS.with_borrow_mut(|pins| {
+        let before: Vec<String> = pins.iter().enumerate().map(|(i, p)| match pin_slot_id(p, i) { SlotId::Pin(k) => k, _ => String::new() }).collect();
+        pins.sort_by_key(|p| {
+            let k = wstr_of(&p.lnk).to_lowercase();
+            pin_keys.iter().position(|x| *x == k).unwrap_or(usize::MAX)
+        });
+        let after: Vec<String> = pins.iter().enumerate().map(|(i, p)| match pin_slot_id(p, i) { SlotId::Pin(k) => k, _ => String::new() }).collect();
+        before != after
+    });
+    if changed {
+        save_pin_order();
+        refresh_buttons();
+    }
 }
 
 /// The bar's right end (tray icons, system group, power buttons, clock) under x along the bar.
@@ -2749,6 +2876,13 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 if let Some(p) = PINS.with_borrow(|p| p.iter().position(|x| wstr_of(&x.lnk) == lnk)) {
                     let to = if matches!(a, A::Left) { p.wrapping_sub(1) } else { p + 1 };
                     if PINS.with_borrow_mut(|v| (to < v.len()).then(|| v.swap(p, to))).is_some() {
+                        let k0 = SlotId::Pin(lnk.to_lowercase());
+                        let k1 = PINS.with_borrow(|v| pin_slot_id(&v[p], p));
+                        BAR_SLOTS.with_borrow_mut(|slots| {
+                            if let (Some(a), Some(b)) = (slots.iter().position(|x| *x == k0), slots.iter().position(|x| *x == k1)) {
+                                slots.swap(a, b);
+                            }
+                        });
                         save_pin_order();
                         refresh_buttons();
                     }
@@ -3378,6 +3512,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         return 0;
     }
+    if msg != 0 && msg == i18n::style::msg() {
+        i18n::style::reload();
+        refresh_buttons();
+        InvalidateRect(hwnd, null(), 0);
+        return 0;
+    }
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
@@ -3460,6 +3600,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             menubar::set_from_top(false);
+            if let Some(mut d) = BAR_DRAG.get() {
+                let pos = if vert() { (lp >> 16) as i16 as i32 } else { (lp & 0xffff) as i16 as i32 };
+                if !d.moved && (pos - d.start).abs() >= sc(6) {
+                    d.moved = true;
+                    hide_tip(hwnd);
+                    thumbs::hide_preview();
+                }
+                if d.moved {
+                    let btn_n = BTNS.with_borrow(|b| b.len());
+                    let (min_idx, max_idx) = (1, btn_n.saturating_sub(1));
+                    if min_idx < max_idx {
+                        let bounds = btn_bounds(hwnd);
+                        let next = drag_step(&bounds, d.btn, pos, min_idx, max_idx);
+                        if next != d.btn && move_bar_btn(d.btn, next) {
+                            d.btn = next;
+                            HOT.set(next as i32);
+                        }
+                    }
+                }
+                BAR_DRAG.set(Some(d));
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             if dock() {
                 mag::hover((lp & 0xffff) as i16 as i32); // the icons follow the pointer every move
                 InvalidateRect(hwnd, null(), 0);
@@ -3476,6 +3639,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_MOUSELEAVE => {
+            if BAR_DRAG.get().is_some() {
+                return 0;
+            }
             hide_tip(hwnd);
             HOT.set(-1);
             mag::leave();
@@ -3506,10 +3672,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 fly::context_menu(x); // right click on an empty spot
             } else if h >= 1 && msg == WM_RBUTTONDOWN {
                 app_menu(hwnd, h);
+            } else if h >= 1 && msg == WM_LBUTTONDOWN {
+                BAR_DRAG.set(Some(BarDrag { btn: h as usize, start: x, moved: false }));
+                SetCapture(hwnd);
             } else {
                 click(h, msg == WM_LBUTTONDOWN, msg == WM_MBUTTONDOWN);
             }
             InvalidateRect(hwnd, null(), 0);
+        }
+        WM_LBUTTONUP => {
+            if let Some(d) = BAR_DRAG.take() {
+                ReleaseCapture();
+                if d.moved {
+                    persist_pin_order_from_slots();
+                } else {
+                    click(d.btn as i32, true, false);
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(d) = BAR_DRAG.take() {
+                if d.moved {
+                    persist_pin_order_from_slots();
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         CALLBACK => {
             if wp == ABN_FULLSCREENAPP as usize {
@@ -3715,6 +3903,44 @@ mod tests {
         assert_eq!(&px[..3], &[5, 10, 16]); // premultiplied
         assert_eq!(px[7], 255); // solid
         assert!(px[11] > 140 && px[11] < 255); // in between
+    }
+
+    #[test]
+    fn sync_and_move_slots_mix_pins_and_windows_freely() {
+        use super::SlotId;
+        let mut slots = Vec::new();
+        let present = vec![
+            SlotId::Pin("explorer.lnk".into()),
+            SlotId::Pin("chrome.lnk".into()),
+            SlotId::Win(101), // e.g. Notepad
+        ];
+        super::sync_slots(&mut slots, &present);
+        assert_eq!(slots, present);
+
+        // Move Notepad (index 2) all the way left past pinned apps (to index 0)
+        assert!(super::move_slot(&mut slots, 2, 1));
+        assert!(super::move_slot(&mut slots, 1, 0));
+        assert_eq!(slots[0], SlotId::Win(101));
+
+        // Subsequent refresh preserves Notepad at index 0
+        super::sync_slots(&mut slots, &present);
+        assert_eq!(slots[0], SlotId::Win(101));
+
+        // Closing Notepad removes it cleanly
+        super::sync_slots(&mut slots, &present[..2]);
+        assert_eq!(slots, present[..2].to_vec());
+    }
+
+    #[test]
+    fn drag_step_avoids_ping_pong_with_asymmetric_widths() {
+        // Simulates Super WXP: button 1 is expanded (196px), button 2 is icon-only (38px)
+        let bounds = vec![(1, 100, 296), (2, 300, 338)];
+        // Dragging right past midpoint of button 2 (319) swaps to 2
+        assert_eq!(super::drag_step(&bounds, 1, 325, 1, 2), 2);
+        // After swap, bounds flip: button 1 is 38px (100..138), button 2 is 196px (142..338)
+        let swapped = vec![(1, 100, 138), (2, 142, 338)];
+        // Same cursor x=325 stays at 2 (no ping-pong back to 1 since 325 > 119)
+        assert_eq!(super::drag_step(&swapped, 2, 325, 1, 2), 2);
     }
 
     #[test]

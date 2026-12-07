@@ -27,10 +27,36 @@ thread_local! {
 }
 
 fn btn_key(b: &Btn) -> isize {
-    b.pin
-        .map(|p| -(p as isize) - 1)
-        .or_else(|| b.wins.first().map(|&w| w as isize))
+    b.wins
+        .first()
+        .map(|&w| w as isize)
+        .or_else(|| b.pin.map(|p| -(p as isize) - 1))
         .unwrap_or(0)
+}
+
+unsafe fn win_app_key(w: HWND) -> Option<String> {
+    let raw = exe_of(w);
+    let aumid = win_meta(w).0;
+    if raw.is_empty() || (is_host(&raw) && aumid.is_empty()) {
+        None
+    } else {
+        Some(format!("{raw}|{aumid}"))
+    }
+}
+
+unsafe fn active_app_key(act_w: HWND) -> Option<String> {
+    if act_w.is_null() || i18n::style::wxp_group() {
+        return None;
+    }
+    win_app_key(act_w)
+}
+
+unsafe fn btn_expanded(b: &Btn, act_w: HWND, act_key: Option<&str>) -> bool {
+    if !act_w.is_null() && b.wins.contains(&act_w) {
+        return true;
+    }
+    let Some(ak) = act_key else { return false };
+    b.wins.iter().any(|&w| win_app_key(w).as_deref() == Some(ak))
 }
 
 fn exp_of(b: &Btn) -> f32 {
@@ -40,10 +66,11 @@ fn exp_of(b: &Btn) -> f32 {
 
 unsafe fn step_springs(act_w: HWND) {
     let now = now_ms();
+    let act_key = active_app_key(act_w);
     let targets: Vec<(isize, bool)> = BTNS.with_borrow(|list| {
         list.iter()
             .skip(1)
-            .map(|b| (btn_key(b), !act_w.is_null() && b.wins.contains(&act_w)))
+            .map(|b| (btn_key(b), btn_expanded(b, act_w, act_key.as_deref())))
             .collect()
     });
     EXP.with_borrow_mut(|m| {
@@ -126,10 +153,11 @@ pub(crate) fn layout(w: i32) -> WxpLayout {
         let closed_target = sc(38);
         let open_target = sc(196);
         let total_gaps = gap * (count as i32 - 1);
+        let act_key = unsafe { active_app_key(act_w) };
         let open_count = if act_w.is_null() {
             0
         } else {
-            list.iter().skip(1).filter(|b| b.wins.contains(&act_w)).count() as i32
+            list.iter().skip(1).filter(|b| unsafe { btn_expanded(b, act_w, act_key.as_deref()) }).count() as i32
         };
         let closed_count = count as i32 - open_count;
 
@@ -139,7 +167,7 @@ pub(crate) fn layout(w: i32) -> WxpLayout {
             (cw, cw)
         } else if open_count > 0 {
             let rem = avail - total_gaps - closed_count * closed_target;
-            let max_safe_open = ((rem as f32 / 1.15) as i32).clamp(closed_target, open_target);
+            let max_safe_open = ((rem as f32 / (open_count as f32 * 1.15)) as i32).clamp(closed_target, open_target);
             let ow = (rem / open_count).clamp(closed_target, max_safe_open);
             (closed_target, ow)
         } else {
@@ -647,13 +675,18 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                     if k > 0.01 && vis < 0.99 {
                         fill_a(dc, r, rgb(255, 255, 255), sc(8), (k.min(1.0) * (1.0 - vis) * 255.0) as u8);
                     }
-                    let c_top = argb(mix(mix(rgb(108, 172, 252), rgb(138, 194, 255), th), rgb(255, 255, 255), 0.12 * tp), 0.96 * vis);
-                    let c_bot = argb(mix(mix(rgb(68, 134, 236), rgb(90, 152, 246), th), rgb(255, 255, 255), 0.08 * tp), 0.96 * vis);
-                    let border = argb(rgb(220, 238, 255), 0.84 * vis);
+                    let (t_base, t_hot, b_base, b_hot, alpha, brd_rgb, brd_a) = if act {
+                        (rgb(108, 172, 252), rgb(138, 194, 255), rgb(68, 134, 236), rgb(90, 152, 246), 0.96, rgb(220, 238, 255), 0.84)
+                    } else {
+                        (rgb(72, 138, 234), rgb(96, 160, 246), rgb(36, 102, 210), rgb(54, 122, 224), 0.80, rgb(186, 220, 255), 0.56)
+                    };
+                    let c_top = argb(mix(mix(t_base, t_hot, th), rgb(255, 255, 255), 0.12 * tp), alpha * vis);
+                    let c_bot = argb(mix(mix(b_base, b_hot, th), rgb(255, 255, 255), 0.08 * tp), alpha * vis);
+                    let border = argb(brd_rgb, brd_a * vis);
                     fill_round_grad(g, r, sc(7) as f32, c_top, c_bot, Some(border));
                     let sheen_h = ((r.bottom - r.top) as f32 * 0.42).max(3.0);
                     let sheen = round_path(r.left as f32 + 1.0, r.top as f32 + 1.0, (r.right - r.left - 2) as f32, sheen_h, sc(6) as f32);
-                    fill_vgrad_path(g, sheen, r.top + 1, r.top + sheen_h as i32, argb(rgb(255, 255, 255), 0.18 * vis), argb(rgb(255, 255, 255), 0.0));
+                    fill_vgrad_path(g, sheen, r.top + 1, r.top + sheen_h as i32, argb(rgb(255, 255, 255), (if act { 0.18 } else { 0.12 }) * vis), argb(rgb(255, 255, 255), 0.0));
                     GdipDeletePath(sheen);
                 } else if att {
                     fill_round_grad(
@@ -669,6 +702,11 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                     if k > 0.01 {
                         fill_a(dc, r, rgb(255, 255, 255), sc(8), (k.min(1.0) * 255.0) as u8);
                     }
+                }
+                if dragging_btn() == Some(i) {
+                    let dp = round_path(r.left as f32, r.top as f32, (r.right - r.left).max(1) as f32, (r.bottom - r.top).max(1) as f32, sc(7) as f32);
+                    stroke_path(g, dp, argb(rgb(255, 255, 255), 0.92), 1.8);
+                    GdipDeletePath(dp);
                 }
 
                 let ic = match b.pin {

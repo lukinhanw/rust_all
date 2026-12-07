@@ -75,6 +75,7 @@ fn store(s: Style) {
 
 /// Reads the file again now (on the "style changed" broadcast).
 pub fn reload() {
+    WXP_GROUP_AT.store(0, Relaxed);
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
     let name = std::env::var("WINRUST_STYLE").ok().or_else(|| file().and_then(|f| std::fs::read_to_string(f).ok()));
     store(Style::parse(&name.unwrap_or_default()));
@@ -670,5 +671,47 @@ pub fn set_alttab_per_monitor(on: bool) {
     if let Some(f) = mon_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+fn wxp_group_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("wxp-group.txt"))
+}
+
+static WXP_GROUP: AtomicU8 = AtomicU8::new(1);
+static WXP_GROUP_AT: AtomicU64 = AtomicU64::new(0);
+
+fn parse_wxp_group(s: &str) -> bool {
+    s.trim() != "0"
+}
+
+/// Group windows of the same app on the Super WXP taskbar (on by default unless %ProgramData%\WinRust\wxp-group.txt says 0).
+pub fn wxp_group() -> bool {
+    if now_ms().saturating_sub(WXP_GROUP_AT.load(Relaxed)) > 1000 {
+        let on = wxp_group_file().and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| parse_wxp_group(&s));
+        WXP_GROUP.store(on as u8, Relaxed);
+        WXP_GROUP_AT.store(now_ms(), Relaxed);
+    }
+    WXP_GROUP.load(Relaxed) == 1
+}
+
+pub fn set_wxp_group(on: bool) {
+    WXP_GROUP.store(on as u8, Relaxed);
+    WXP_GROUP_AT.store(now_ms(), Relaxed);
+    if let Some(f) = wxp_group_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+#[cfg(test)]
+mod wxp_group_tests {
+    #[test]
+    fn wxp_group_parses_default_and_zero() {
+        assert!(!super::parse_wxp_group("0"));
+        assert!(!super::parse_wxp_group(" 0\r\n"));
+        assert!(super::parse_wxp_group("1"));
+        assert!(super::parse_wxp_group(""));
     }
 }
