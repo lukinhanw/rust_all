@@ -100,6 +100,11 @@ enum Op {
     WxpGroup, // group taskbar windows (Super WXP only)
     DeskIcons, // the size of the desktop's icons
     Cursors,   // the mouse pointers: Windows' or one of the W12 sets
+    CursorSize, // normal or large W12 pointers
+}
+
+fn cursor_size_text() -> String {
+    cursors::size_names()[cursors::size()].to_string()
 }
 
 fn desk_icon_names() -> [&'static str; 4] {
@@ -300,7 +305,7 @@ fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::DeskIcons | Op::Cursors)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::DeskIcons | Op::Cursors | Op::CursorSize)
         || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
@@ -313,6 +318,7 @@ fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
             (desk_icon_names().iter().map(|s| s.to_string()).collect(), winrust_common::deskicons::SIZES.iter().position(|&v| v == px))
         }
         Op::Cursors => (cursors::names().iter().map(|s| s.to_string()).collect(), Some(cursors::current())),
+        Op::CursorSize => (cursors::size_names().iter().map(|s| s.to_string()).collect(), Some(cursors::size())),
         Op::Res => {
             let (modes, c) = (display::modes(), display::current()?);
             let r = display::resolutions(&modes);
@@ -380,8 +386,16 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             }
         }
         (Op::Cursors, _) => {
-            if i != cursors::current() {
+            // a W12 set is drawn again even when it is the current one (an older build may have drawn it otherwise)
+            if i != cursors::current() || i > 0 {
                 if let Err(e) = cursors::apply(i) {
+                    note(e);
+                }
+            }
+        }
+        (Op::CursorSize, _) => {
+            if i != cursors::size() {
+                if let Err(e) = cursors::set_size(i) {
                     note(e);
                 }
             }
@@ -765,6 +779,7 @@ fn pages() -> Vec<Page> {
                     head(t!("Рабочий стол и указатель", "Desktop and pointer", ja: "デスクトップとポインター", pt: "Área de trabalho e ponteiro", zh: "桌面和指针")),
                     Row::Cycle(t!("Значки рабочего стола", "Desktop icons", ja: "デスクトップ アイコン", pt: "Ícones da área de trabalho", zh: "桌面图标").into(), desk_icon_text, Op::DeskIcons),
                     Row::Cycle(t!("Указатели мыши", "Mouse pointers", ja: "マウス ポインター", pt: "Ponteiros do mouse", zh: "鼠标指针").into(), cursor_text, Op::Cursors),
+                    Row::Cycle(t!("Размер указателей W12", "W12 pointer size", ja: "W12 ポインターのサイズ", pt: "Tamanho dos ponteiros W12", zh: "W12 指针大小").into(), cursor_size_text, Op::CursorSize),
                 ];
                 if wxp::on() {
                     pers_rows.push(head("Super WXP"));

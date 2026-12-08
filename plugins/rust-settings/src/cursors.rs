@@ -2,6 +2,7 @@
 //! 32 to 128 px): "W12 light", white with a blue edge, and "W12 blue", blue with a white edge. Choosing one writes the
 //! files to %LOCALAPPDATA%\WinRust\cursors, points HKCU\Control Panel\Cursors at them and has Windows load them. The busy
 //! pointers (animated), help, pen, pin and person are left as they were. "Windows" puts back what was there before.
+//! The W12 pointers come in two sizes: normal (as big as Windows' own) and large.
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::{
@@ -19,6 +20,31 @@ const KINDS: [&str; 11] = ["Arrow", "Hand", "IBeam", "SizeNS", "SizeWE", "SizeNW
 /// Every pointer value Windows keeps (the backup holds them all).
 const ALL: [&str; 17] = ["", "AppStarting", "Arrow", "Crosshair", "Hand", "Help", "IBeam", "No", "NWPen", "SizeAll", "SizeNESW", "SizeNS", "SizeNWSE", "SizeWE", "UpArrow", "Wait", "Pin"];
 const SIZES: [i32; 5] = [32, 48, 64, 96, 128];
+/// How much of its box a pointer's shape takes: normal (as tall as Windows' own arrow) or large (the whole box).
+const INNER: [f32; 2] = [0.66, 1.0];
+
+pub fn size_names() -> [&'static str; 2] {
+    [t!("Обычные", "Normal", ja: "標準", pt: "Normais", zh: "标准"), t!("Крупные", "Large", ja: "大", pt: "Grandes", zh: "大")]
+}
+
+fn size_file() -> PathBuf {
+    dir().join("size.txt")
+}
+
+/// The chosen size: 0 normal, 1 large.
+pub fn size() -> usize {
+    (std::fs::read_to_string(size_file()).unwrap_or_default().trim() == "large") as usize
+}
+
+/// Saves the size and draws the W12 set in use again at it.
+pub fn set_size(k: usize) -> Result<(), String> {
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::write(size_file(), if k == 1 { "large" } else { "normal" }).map_err(|e| e.to_string())?;
+    match current() {
+        0 => Result::Ok(()),
+        set => apply(set),
+    }
+}
 const SETS: [&str; 2] = ["w12-light", "w12-blue"];
 
 pub fn names() -> [&'static str; 3] {
@@ -199,6 +225,7 @@ unsafe fn path_of(parts: &[Part]) -> *mut GpPath {
 pub fn render(set: usize, kind: &str, px: i32) -> (Vec<u32>, (u16, u16)) {
     let (parts, angle, hot) = shape(kind);
     let u = px as f32 / 32.0;
+    let inner = INNER[size()];
     let mut out = vec![0u32; (px * px) as usize];
     unsafe {
         let mut bmp: *mut GpBitmap = null_mut();
@@ -218,8 +245,12 @@ pub fn render(set: usize, kind: &str, px: i32) -> (Vec<u32>, (u16, u16)) {
             _ => (argb(255, 255, 255, 1.0), argb(104, 178, 255, 1.0), argb(30, 98, 218, 1.0)),
         };
         // the box, turned around its centre, then each layer: a soft shadow, the edge, the fill
+        // the shapes fill their 32 box, Windows' pointers use about 3/4 of it: drawn smaller, around the hot spot (which stays put)
         let place = |dx: f32, dy: f32| {
             GdipResetWorldTransform(g);
+            GdipTranslateWorldTransform(g, -hot.0, -hot.1, MatrixOrderAppend);
+            GdipScaleWorldTransform(g, inner, inner, MatrixOrderAppend);
+            GdipTranslateWorldTransform(g, hot.0, hot.1, MatrixOrderAppend);
             GdipScaleWorldTransform(g, u, u, MatrixOrderAppend);
             GdipTranslateWorldTransform(g, -16.0 * u, -16.0 * u, MatrixOrderAppend);
             GdipRotateWorldTransform(g, angle, MatrixOrderAppend);
@@ -329,10 +360,40 @@ mod tests {
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
             let (px, pad) = (48, 16);
-            let (w, h) = ((px + pad) * KINDS.len() as i32 + pad, (px + pad) * 4 + pad);
+            let (w, h) = ((px + pad) * KINDS.len() as i32 + pad, (px + pad) * 5 + pad);
             let mut sheet: *mut GpBitmap = null_mut();
             GdipCreateBitmapFromScan0(w, h, 0, 0x0026_200A, null_mut(), &mut sheet);
-            for row in 0..4 {
+            // the last row: Windows' own pointers at the same size, to compare
+            let aero = ["aero_arrow", "aero_link", "", "aero_ns", "aero_ew", "aero_nwse", "aero_nesw", "aero_move", "aero_unavail", "", "aero_up"];
+            let windows = |i: usize| -> Vec<u32> {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{IMAGE_CURSOR, LR_LOADFROMFILE, LoadImageW};
+                let mut out = vec![0u32; (px * px) as usize];
+                if aero[i].is_empty() {
+                    return out;
+                }
+                let f = wide(&format!(r"C:\Windows\Cursors\{}.cur", aero[i]));
+                let hc = LoadImageW(null_mut(), f.as_ptr(), IMAGE_CURSOR, px, px, LR_LOADFROMFILE);
+                let mut bmp: *mut GpBitmap = null_mut();
+                if !hc.is_null() && GdipCreateBitmapFromScan0(px, px, 0, 0x0026_200A, null_mut(), &mut bmp) == Ok {
+                    // drawn by GDI over a light grey square (GDI+ drops a cursor's alpha)
+                    let mut g = null_mut();
+                    GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g);
+                    GdipGraphicsClear(g, 0xFFF4F6FA);
+                    let mut dc = null_mut();
+                    GdipGetDC(g, &mut dc);
+                    windows_sys::Win32::UI::WindowsAndMessaging::DrawIconEx(dc as _, 0, 0, hc, px, px, 0, null_mut(), 3);
+                    GdipReleaseDC(g, dc);
+                    GdipDeleteGraphics(g);
+                    for y in 0..px {
+                        for x in 0..px {
+                            GdipBitmapGetPixel(bmp, x, y, &mut out[(y * px + x) as usize]);
+                        }
+                    }
+                    GdipDisposeImage(bmp as *mut GpImage);
+                }
+                out
+            };
+            for row in 0..5 {
                 let bg = if row % 2 == 0 { 0xFFF4F6FA } else { 0xFF1E2230 };
                 for y in 0..(px + pad) {
                     for x in 0..w {
@@ -340,7 +401,7 @@ mod tests {
                     }
                 }
                 for (i, kind) in KINDS.iter().enumerate() {
-                    let (pix, _) = render(row as usize / 2, kind, px);
+                    let pix = if row == 4 { windows(i) } else { render(row as usize / 2, kind, px).0 };
                     for y in 0..px {
                         for x in 0..px {
                             let c = pix[(y * px + x) as usize];
