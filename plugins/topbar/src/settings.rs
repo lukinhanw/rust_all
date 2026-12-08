@@ -49,6 +49,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Win98 => "Windows 98",
         Win7 => "Windows 7",
         SuperWxp => "Super WXP",
+        W12 => "W12",
     }
 }
 
@@ -149,6 +150,18 @@ pub(crate) unsafe fn bar_page() {
     } else {
         (None, None)
     };
+    let (q0, a0) = if style() == Style::W12 {
+        items.push(fly::MItem::head(t!("W12: быстрое действие", "W12: quick action", ja: "W12: クイック アクション", pt: "W12: atalho rápido", zh: "W12：快捷操作")));
+        let q0 = items.len();
+        items.extend(crate::w12::quick_items().into_iter().map(|(n, on)| fly::MItem::new(n).on(on)));
+        items.push(fly::MItem::head(t!("W12: системные приложения", "W12: system apps", ja: "W12: システム アプリ", pt: "W12: apps do sistema", zh: "W12：系统应用")));
+        let a0 = items.len();
+        items.extend(crate::w12::sys_items().into_iter().map(|(n, on)| fly::MItem::new(n).on(on)));
+        (Some(q0), Some(a0))
+    } else {
+        (None, None)
+    };
+    let (nq, na) = (crate::w12::quick_items().len(), crate::w12::sys_items().len());
     gear_page("\u{E8A1}", t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), t!("Где она, какого размера и как себя ведёт", "Where it sits, its size and behavior", ja: "配置場所、サイズ、動作", pt: "Onde fica, seu tamanho e comportamento", zh: "其位置、大小和行为"), items, move |i| {
         match i {
             2..=4 => st::set_side(sides[i - 2]),
@@ -161,6 +174,8 @@ pub(crate) unsafe fn bar_page() {
             _ if Some(i) == wxp_grp_idx => st::set_wxp_group(!st::wxp_group()),
             _ if mag0.is_some_and(|m| (m..m + 4).contains(&i)) => crate::mag::set_level((i - mag0.unwrap()) as u8), // the dock window resizes for the room the icons need
             _ if sz0.is_some_and(|s| (s..s + 3).contains(&i)) => crate::set_dock_icons((i - sz0.unwrap()) as u8), // a new size: the icons load again at it (cached per size)
+            _ if q0.is_some_and(|q| (q..q + nq).contains(&i)) => crate::w12::set_quick(i - q0.unwrap()), // the bar resizes around the capsules
+            _ if a0.is_some_and(|a| (a..a + na).contains(&i)) => crate::w12::toggle_sys(i - a0.unwrap()),
             _ => return style_menu(),
         }
         relook(i != 12 && i != 13 && Some(i) != roundmax_idx && Some(i) != wxp_grp_idx);

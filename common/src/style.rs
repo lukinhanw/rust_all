@@ -17,9 +17,10 @@ pub enum Style {
     Win98,    // BETA: classic grey, navy accent, square corners, Tahoma
     Win7,     // BETA: Aero-like glass blue
     SuperWxp, // modern Windows XP: glossy Luna blue bar, green curved Start, expanded open-app tabs
+    W12,      // light glass: a floating bar of separate capsules, blue accent
 }
 
-pub const ALL: [Style; 9] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::SuperWxp];
+pub const ALL: [Style; 10] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::SuperWxp, Style::W12];
 
 impl Style {
     pub fn name(self) -> &'static str {
@@ -33,6 +34,7 @@ impl Style {
             Style::Win98 => "win98",
             Style::Win7 => "win7",
             Style::SuperWxp => "superwxp",
+            Style::W12 => "w12",
         }
     }
     /// Unknown or empty text (no file yet, a hand edit) is the normal style.
@@ -53,7 +55,7 @@ impl Style {
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
-        matches!(self, Style::Road | Style::Win98)
+        matches!(self, Style::Road | Style::Win98 | Style::W12)
     }
 }
 
@@ -243,7 +245,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 9] = [
+pub const PALS: [Pal; 10] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
     // terminal: green on black
@@ -262,6 +264,8 @@ pub const PALS: [Pal; 9] = [
     Pal { bg: rgb(31, 58, 96), line: rgb(72, 108, 154), hover: rgb(58, 92, 138), active: rgb(74, 112, 160), accent: rgb(120, 190, 255), text: rgb(255, 255, 255), dim: rgb(176, 198, 226) },
     // superwxp: modern Windows XP Luna blue with green accent
     Pal { bg: rgb(16, 94, 212), line: rgb(92, 166, 255), hover: rgb(44, 128, 240), active: rgb(72, 148, 248), accent: rgb(42, 168, 52), text: rgb(255, 255, 255), dim: rgb(196, 224, 255) },
+    // w12: frosted near-white glass, a clear blue accent
+    Pal { bg: rgb(243, 245, 250), line: rgb(222, 226, 236), hover: rgb(232, 236, 245), active: rgb(222, 230, 246), accent: rgb(0, 103, 220), text: rgb(26, 28, 34), dim: rgb(98, 104, 118) },
 ];
 
 /// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
@@ -477,7 +481,7 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let ruby = style() == Style::Ruby;
-    if !style().light() && !ruby {
+    if !matches!(style(), Style::Road | Style::Win98) && !ruby {
         return;
     }
     let mut g: *mut GpGraphics = std::ptr::null_mut();

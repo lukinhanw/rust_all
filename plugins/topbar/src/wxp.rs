@@ -324,11 +324,11 @@ pub(crate) unsafe fn btn_label(b: &Btn, fg: HWND) -> String {
     }
 }
 
-fn argb(c: u32, a: f32) -> u32 {
+pub(crate) fn argb(c: u32, a: f32) -> u32 {
     ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
 }
 
-unsafe fn round_path(x: f32, y: f32, w: f32, h: f32, rad: f32) -> *mut GpPath {
+pub(crate) unsafe fn round_path(x: f32, y: f32, w: f32, h: f32, rad: f32) -> *mut GpPath {
     let mut path: *mut GpPath = null_mut();
     GdipCreatePath(FillModeAlternate, &mut path);
     let d = (rad * 2.0).min(w).min(h).max(1.0);
@@ -357,7 +357,7 @@ unsafe fn fill_vgrad_rect(g: *mut GpGraphics, x: i32, y: i32, w: i32, h: i32, to
     GdipDeleteBrush(br as *mut GpBrush);
 }
 
-unsafe fn fill_vgrad_path(g: *mut GpGraphics, path: *mut GpPath, y0: i32, y1: i32, top: u32, bot: u32) {
+pub(crate) unsafe fn fill_vgrad_path(g: *mut GpGraphics, path: *mut GpPath, y0: i32, y1: i32, top: u32, bot: u32) {
     let mut br: *mut GpLineGradient = null_mut();
     GdipCreateLineBrushI(
         &Point { X: 0, Y: y0 },
@@ -371,7 +371,7 @@ unsafe fn fill_vgrad_path(g: *mut GpGraphics, path: *mut GpPath, y0: i32, y1: i3
     GdipDeleteBrush(br as *mut GpBrush);
 }
 
-unsafe fn stroke_path(g: *mut GpGraphics, path: *mut GpPath, color: u32, width: f32) {
+pub(crate) unsafe fn stroke_path(g: *mut GpGraphics, path: *mut GpPath, color: u32, width: f32) {
     let mut pen: *mut GpPen = null_mut();
     GdipCreatePen1(color, width, UnitPixel, &mut pen);
     GdipDrawPath(g, pen, path);
@@ -904,7 +904,7 @@ pub(crate) const WXP_SPLIT: i32 = 248;
 pub(crate) const WXP_HEAD_H: i32 = 68;
 pub(crate) const WXP_FOOT_H: i32 = 54;
 
-unsafe fn fill_solid_path(g: *mut GpGraphics, path: *mut GpPath, color: u32) {
+pub(crate) unsafe fn fill_solid_path(g: *mut GpGraphics, path: *mut GpPath, color: u32) {
     let mut br: *mut GpSolidFill = null_mut();
     GdipCreateSolidFill(color, &mut br);
     GdipFillPath(g, br as *mut GpBrush, path);

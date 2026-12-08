@@ -38,10 +38,22 @@ enum Act {
     Keyboard,   // the on-screen keyboard button in the Start search field
     WxpAll,     // Super WXP Start: toggle Pinned / All apps
     WxpOpen(&'static str), // Super WXP Start: calendar, folders, run, control panel
+    W12Nav(u8),           // W12 Start's rail: 0 picture, 1 Start, 2 Apps, 3 Create, 4 folder, 5 Settings, 6 power
+    W12Run(u8, usize),    // W12 Start: an app (section, index into APPS)
+    W12Card(u8),          // W12 Start: 0 the calendar card's button, 1 the last file's
+    W12Create(u8),        // W12 Start's Create page
+    W12Edit,              // W12 Start: the Essentials folder's pencil
 }
 
 fn wxp_start() -> bool {
     style() == Style::SuperWxp
+}
+
+#[path = "w12_start.rs"]
+pub(crate) mod w12_start; // the W12 Start menu
+
+fn w12s() -> bool {
+    style() == Style::W12
 }
 
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
@@ -385,7 +397,7 @@ fn filtered() -> Vec<usize> {
     if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
         // nothing pinned yet (or Super WXP "All" clicked): every app, A to Z, like Windows' "All apps"
-        if pinned.is_empty() || (wxp_start() && WXP_ALL.get()) {
+        if pinned.is_empty() || (wxp_start() && WXP_ALL.get()) || (w12s() && w12_start::all_apps()) {
             return (0..apps.len()).collect();
         }
         // nothing typed: only what the user pinned (an app that is not a Start menu shortcut joins the list on demand)
@@ -634,7 +646,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
         Kind::Cal => (330, 340),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => if wxp_start() { (wxp::WXP_START_W, wxp::WXP_START_H) } else { (560, 640) },
+        Kind::Start => if wxp_start() { (wxp::WXP_START_W, wxp::WXP_START_H) } else if w12s() { (w12_start::W, w12_start::H) } else { (560, 640) },
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -749,6 +761,9 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             menu_rows().0.into_iter().enumerate().filter(|(i, _)| !heads[*i]).map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
         Kind::Start => {
+            if w12s() {
+                return w12_start::rects();
+            }
             if wxp_start() {
                 let f = filtered();
                 let s = SCROLL.get();
@@ -1025,6 +1040,9 @@ pub fn toggle(k: Kind) {
             }
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
+                if w12s() {
+                    w12_start::on_open();
+                }
                 std::thread::spawn(load_apps); // apps installed since the last open show up (the panel repaints every second)
             }
             _ => {}
@@ -1050,7 +1068,7 @@ pub fn toggle(k: Kind) {
         }
         FIN.set((x, fy));
         T0.set(now_ms());
-        SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+        SetWindowRgn(hw, if k == Kind::Start && w12s() { w12_start::region() } else { CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)) }, 1);
         FH.set(hw);
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
@@ -1303,6 +1321,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             if launch(i) {
                 close();
             }
+        }
+        Act::W12Nav(_) | Act::W12Run(..) | Act::W12Card(_) | Act::W12Create(_) | Act::W12Edit => {
+            w12_start::run(a);
         }
         Act::Power(p) => {
             if p >= 2 && CONFIRM.get() != p as i32 {
@@ -1813,6 +1834,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
             });
         }
+        Kind::Start if w12s() => w12_start::paint(dc, cr),
         Kind::Start if wxp_start() => {
             wxp::paint_start_frame(dc, cr);
             let q = QUERY.with_borrow(|q| q.clone());
@@ -2058,6 +2080,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONUP => {
             match (k, act_at(k, x, y)) {
                 (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Start, Some((_, Act::W12Run(_, i)))) => w12_start::app_menu(hw, i, x, y),
                 (Kind::Wifi, Some((_, Act::Net(_) | Act::NetOff))) if PASS.with_borrow(|p| p.is_none()) => {
                     let i = if let Some((_, Act::Net(i))) = act_at(k, x, y) { i } else { NETS.with_borrow(|n| n.iter().position(|n| n.connected)).unwrap_or(0) };
                     if let Some(ssid) = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone())) {
@@ -2128,7 +2151,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     }
                 }
             } else if k == Kind::Start {
-                if c == 13 {
+                if c == 13 && w12s() && !w12_start::keys_move() {
+                    // the W12 Start page has no list: Enter opens nothing
+                } else if c == 13 {
                     if launch(SEL.get()) {
                         close();
                         return 0;

@@ -44,6 +44,7 @@ mod roundmax; // maximized windows keep their round corners
 mod mag; // the dock's magnification
 mod appmenu; // the app's menus on the menu bar
 mod wxp; // Super WXP: modern Windows XP taskbar
+mod w12; // W12: a floating bar of light-glass capsules
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -95,6 +96,10 @@ fn dock() -> bool {
 fn wxp_bar() -> bool {
     style() == Style::SuperWxp && !vert()
 }
+/// The W12 taskbar: separate light-glass capsules floating over the bottom edge.
+fn w12_bar() -> bool {
+    style() == Style::W12 && !vert()
+}
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
     if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
@@ -109,11 +114,15 @@ unsafe fn side_x(w: i32) -> i32 {
 }
 /// Gap under the floating dock.
 fn dock_gap() -> i32 {
-    if dock() { sc(8) } else { 0 }
+    if dock() || w12_bar() { sc(8) } else { 0 }
 }
 /// Screen x and width of the bar: the whole screen, or the dock in the middle.
 unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);
+    if w12_bar() {
+        let w = w12::width().min(cx);
+        return ((cx - w) / 2, w);
+    }
     if dock() {
         // as wide as its buttons (Start and the apps), like the macOS dock
         let n = BTNS.with_borrow(|b| b.len()) as i32;
@@ -231,8 +240,10 @@ fn bump_name(name: &str) {
     uses(&name); // loads the file first
     let mut g = USAGE.lock().unwrap();
     let m = g.as_mut().unwrap();
-    *m.entry(name).or_insert(0) += 1;
+    *m.entry(name.clone()).or_insert(0) += 1;
     let _ = std::fs::write(appdata_file("topbar-usage.txt"), m.iter().map(|(k, n)| format!("{k}\t{n}\n")).collect::<String>());
+    drop(g);
+    fly::w12_start::note_launch(&name); // "Recently used" in the W12 Start menu
 }
 fn lnk_uses(lnk: &std::path::Path) -> u32 {
     uses(&lnk.file_stem().unwrap_or_default().to_string_lossy().to_lowercase())
@@ -287,7 +298,7 @@ fn sc(v: i32) -> i32 {
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
-    if vert() { sc(60 + d) } else { sc(BAR_H + d) }
+    if vert() { sc(60 + d) } else if w12_bar() { sc(BAR_H + 14 + d) } else { sc(BAR_H + d) }
 }
 /// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, or its top in the tiling style).
 unsafe fn bar_top() -> i32 {
@@ -465,6 +476,9 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// Tooltip text of a bar element ("" = none).
 unsafe fn tip_text(h: i32) -> String {
+    if let Some(t) = w12::tip(h) {
+        return t;
+    }
     match h {
         SEARCH => "Search".into(),
         TASKVIEW => t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas").into(),
@@ -816,7 +830,7 @@ unsafe fn place(hwnd: HWND) {
 
 /// The dock grows and shrinks with its buttons (an app opened or closed).
 unsafe fn fit_dock(hwnd: HWND) {
-    if !dock() {
+    if !dock() && !w12_bar() {
         return;
     }
     let mut r: RECT = zeroed();
@@ -837,7 +851,7 @@ thread_local! {
 /// styles keep the plain layered window with one alpha for all. A window that used one way must drop and take
 /// WS_EX_LAYERED again before the other works. Returns whether the bar is glass now.
 pub(crate) unsafe fn glass(hwnd: HWND) -> bool {
-    let on = dock();
+    let on = dock() || w12_bar();
     if GLASS.replace(on) != on {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
@@ -1678,6 +1692,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if wxp_bar() {
         return wxp::hit(r.right, x);
     }
+    if w12_bar() {
+        return w12::hit(r.right, x);
+    }
     if dock() {
         return mag::hit(&l, x); // where the buttons are now, grown or not
     }
@@ -1758,6 +1775,9 @@ unsafe fn btn_bounds(hwnd: HWND) -> Vec<(usize, i32, i32)> {
     GetClientRect(hwnd, &mut r);
     if wxp_bar() {
         return wxp::layout(r.right).btns.into_iter().map(|(i, l, rt, _)| (i, l, rt)).collect();
+    }
+    if w12_bar() {
+        return w12::bounds(r.right);
     }
     let l = layout(if vert() { r.bottom } else { r.right });
     if dock() {
@@ -2508,6 +2528,10 @@ unsafe fn paint(hwnd: HWND) {
         wxp::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
         break 'horiz;
     }
+    if w12_bar() {
+        w12::paint(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+        break 'horiz;
+    }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
     let (top, bot) = (mag::head() + sc(4), h - sc(4)); // the dock's panel sits under the room for grown icons
@@ -2636,6 +2660,13 @@ unsafe fn paint(hwnd: HWND) {
         content(dc);
         GdiFlush();
         let px = std::slice::from_raw_parts_mut(bits, n);
+        if w12_bar() {
+            // the capsules are their own translucent glass: no panel behind them, the gaps stay clear
+            compose(px, &blk, cr.right, [0.0; 4], 0.0, 0, 0.0);
+            let (size, src) = (SIZE { cx: cr.right, cy: h }, POINT { x: 0, y: 0 });
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
+        } else {
         // the glass panel: around the buttons as they are now (wider while magnified), under the room for grown icons
         let row = mag::now(&layout(cr.right));
         let (first, last) = (row.first().copied().unwrap_or((0.0, 0.0, 1.0)), row.last().copied().unwrap_or((0.0, 0.0, 1.0)));
@@ -2657,6 +2688,7 @@ unsafe fn paint(hwnd: HWND) {
         let (size, src) = (SIZE { cx: cr.right, cy: h }, POINT { x: 0, y: 0 });
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
+        }
     } else {
         // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
         if !wxp_bar() {
@@ -3342,6 +3374,15 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         SHOWDESK if left => winrust_common::desktop::toggle(),
         POW_R | POW_S if left => power_click(h),
         GEAR => style_menu(),
+        w12::QUICK if left => w12::run_quick(),
+        w12::QUICK => w12::quick_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
+        k if (w12::SYS0..w12::SYS0 + 16).contains(&k) => {
+            if left {
+                w12::open_sys((k - w12::SYS0) as usize);
+            } else if !mid {
+                w12::sys_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h));
+            }
+        }
         TAPP..=-900 => {
             let slot = (h - TAPP) as usize;
             if slot == 0 {
@@ -3417,6 +3458,13 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     let (w, l) = ((*info).hwnd, bar_layout(bar));
     let exe = exe_of(w);
     let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
+    if w12_bar() {
+        let (x0, x1) = i.and_then(|idx| w12::btn_span(l.w, idx)).unwrap_or((l.w / 2 - sc(24), l.w / 2 + sc(24)));
+        let top = bar_top() + sc(4);
+        let x = bar_x_w().0;
+        (*info).set(RECT { left: x + x0, top, right: x + x1, bottom: top + bar_h() - sc(8) });
+        return;
+    }
     if wxp_bar() && !vert() {
         let (x0, x1) = i.and_then(|idx| wxp::btn_span(l.w, idx)).unwrap_or((l.w / 2 - sc(24), l.w / 2 + sc(24)));
         let top = bar_top() + sc(4);
@@ -3449,6 +3497,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
 fn tip_x(l: &Layout, h: i32) -> i32 {
     if wxp_bar() {
         return wxp::tip_x(l.w, h);
+    }
+    if w12_bar() {
+        return w12::tip_x(l.w, h);
     }
     if dock() && h >= 0 {
         if let Some(&(x, w, _)) = mag::now(l).get(h as usize) {
@@ -3513,8 +3564,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return 0;
     }
     if msg != 0 && msg == i18n::style::msg() {
+        let before = style();
         i18n::style::reload();
         refresh_buttons();
+        if style() != before {
+            place(hwnd); // another program switched the style: the bar's height, width and reserved strip may differ
+        }
         InvalidateRect(hwnd, null(), 0);
         return 0;
     }
@@ -3747,7 +3802,7 @@ fn main() {
             screenshot();
             return;
         }
-        // `topbar --preview quick|wifi`: one flyout on its own (no bar, no hooks), to look at a style change; the process is closed by hand
+        // `topbar --preview quick|wifi|start`: one flyout on its own (no bar, no hooks), to look at a style change; the process is closed by hand
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
             SetProcessDPIAware();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
@@ -3755,7 +3810,15 @@ fn main() {
             GdiplusStartup(&mut tok, &inp, null_mut());
             fly::init(GetModuleHandleW(null()));
             fly::PREVIEW.store(true, Relaxed);
-            fly::toggle(if p == "wifi" { fly::Kind::Wifi } else { fly::Kind::Quick });
+            // the screen's scale like the bar's, or `--scale 1.5` to look at another one
+            let dc = GetDC(null_mut());
+            SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
+            ReleaseDC(null_mut(), dc);
+            if let Some(v) = std::env::args().skip_while(|a| a != "--scale").nth(1).and_then(|v| v.parse::<f32>().ok()) {
+                SCALE.set(v.clamp(0.5, 4.0));
+            }
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // the Start panel's app icons come from the shell
+            fly::toggle(match p.as_str() { "wifi" => fly::Kind::Wifi, "start" => fly::Kind::Start, _ => fly::Kind::Quick });
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);

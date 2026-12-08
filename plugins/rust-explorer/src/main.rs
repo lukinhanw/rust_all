@@ -28,6 +28,7 @@ mod shellwin; // registers the window as a shell window: "Show in folder" from o
 mod menu; // right-click menus drawn like Windows 11's
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod wxp; // Super WXP: modern Windows XP look
+mod w12; // W12: Windows 11, only better
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
@@ -663,18 +664,7 @@ unsafe fn bg_menu(h: HWND) {
     } else {
         // Sort by: the column (dotted), the direction, folders first (ticked), like the Windows 11 folder menu
         let sort = CreatePopupMenu();
-        let (col, asc) = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-        let dot = |on: bool| if on { Mark::Dot } else { Mark::None };
-        // columns of sort_rows: 0 name, 1 modified, 2 type, 3 size
-        add(sort, 20, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称"), None, None, dot(col == 0));
-        add(sort, 21, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期"), None, None, dot(col == 1));
-        add(sort, 22, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型"), None, None, dot(col == 2));
-        add(sort, 23, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小"), None, None, dot(col == 3));
-        menu::sep(sort);
-        add(sort, 30, t!("По возрастанию", "Ascending", ja: "昇順", pt: "Crescente", zh: "升序"), None, None, dot(asc));
-        add(sort, 31, t!("По убыванию", "Descending", ja: "降順", pt: "Decrescente", zh: "降序"), None, None, dot(!asc));
-        menu::sep(sort);
-        add(sort, 17, t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先"), None, None, if mixed_marker().exists() { Mark::None } else { Mark::Tick });
+        sort_items(sort);
         add(m, 0, t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"), Some("\u{E8CB}"), Some(sort), Mark::None);
         let group = CreatePopupMenu();
         let on = group_on();
@@ -697,12 +687,7 @@ unsafe fn bg_menu(h: HWND) {
     let dir = cur_dir();
     match id {
         7 => set_icons_hidden(!icons_hidden()),
-        20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
-        30 | 31 => SORT_ASC.store(id == 30, Relaxed),
-        17 => { // folders first on / off
-            let k = mixed_marker();
-            if k.exists() { let _ = fs::remove_file(&k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&k, "1"); }
-        }
+        20..=23 | 30 | 31 | 17 => sort_pick(id),
         13 | 16 => { // group by date on (13) / off (16)
             let k = group_marker();
             if id == 16 { let _ = fs::remove_file(&k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&k, "1"); }
@@ -728,6 +713,46 @@ unsafe fn bg_menu(h: HWND) {
         _ => {}
     }
     if id != 0 { reload(h); }
+}
+
+/// The sort choices (the folder menu's "Sort by", W12's Sort button): columns, direction, folders first.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sort_items(sort: HMENU) {
+    use menu::{Mark, add};
+    let (col, asc) = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+    let dot = |on: bool| if on { Mark::Dot } else { Mark::None };
+    // columns of sort_rows: 0 name, 1 modified, 2 type, 3 size
+    add(sort, 20, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称"), None, None, dot(col == 0));
+    add(sort, 21, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期"), None, None, dot(col == 1));
+    add(sort, 22, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型"), None, None, dot(col == 2));
+    add(sort, 23, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小"), None, None, dot(col == 3));
+    menu::sep(sort);
+    add(sort, 30, t!("По возрастанию", "Ascending", ja: "昇順", pt: "Crescente", zh: "升序"), None, None, dot(asc));
+    add(sort, 31, t!("По убыванию", "Descending", ja: "降順", pt: "Decrescente", zh: "降序"), None, None, dot(!asc));
+    menu::sep(sort);
+    add(sort, 17, t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先"), None, None, if mixed_marker().exists() { Mark::None } else { Mark::Tick });
+}
+
+/// A sort choice from sort_items (the caller reloads).
+fn sort_pick(id: i32) {
+    match id {
+        20..=23 => SORT_COL.store(id as usize - 20, Relaxed),
+        30 | 31 => SORT_ASC.store(id == 30, Relaxed),
+        17 => { // folders first on / off
+            let k = mixed_marker();
+            if k.exists() { let _ = fs::remove_file(&k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&k, "1"); }
+        }
+        _ => {}
+    }
+}
+
+/// W12's Sort button: the sort choices on their own.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sort_menu(h: HWND) {
+    let m = CreatePopupMenu();
+    sort_items(m);
+    let id = menu::track(m, h);
+    if id != 0 { sort_pick(id); reload(h); }
 }
 
 /// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
@@ -2309,13 +2334,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
-            WM_MOUSEMOVE if !desk() && wxp::on() => {
+            WM_MOUSEMOVE if !desk() && (wxp::on() || w12::on()) => {
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(h, &mut cr);
                 ui::main_hover(h, cr.right, (lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
                 0
             }
-            WM_MOUSELEAVE if !desk() && wxp::on() => { ui::main_leave(h); 0 }
+            WM_MOUSELEAVE if !desk() && (wxp::on() || w12::on()) => { ui::main_leave(h); 0 }
+            WM_TIMER if !desk() && wp == 0x12 => { ui::status_dirty(h); 0 } // W12: hover easing in the main window
+            // W12: the address and search boxes sit in the main window, which hears their focus changes
+            WM_COMMAND if !desk() && w12::on() && matches!(wp >> 16, 0x0100 | 0x0200) => { ui::edit_focus(h, lp as HWND, wp >> 16 == 0x0100); 0 }
             WM_LBUTTONDOWN if !desk() && ui::status_click(h, (lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32) => 0, // the path bar
             ui::WM_UI => {
                 match wp {
@@ -2345,6 +2373,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     16 => undo(h),
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { load(h, p); } } // a folder in the left pane
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path bar
+                    24 => sort_menu(h),
+                    25 => { if let Some(p) = w12::tile_path(lp as usize) { load(h, p); } } // a Quick access tile
                     22 => {
                         if let Some((is_dir, target)) = wxp::task_target(lp as usize) {
                             if is_dir {
