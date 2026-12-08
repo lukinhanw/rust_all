@@ -587,19 +587,74 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
 
 /// "Hide desktop icons" is a marker file, so it survives restarts.
 fn icons_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\desktop-icons-hidden.txt") }
-fn small_marker() -> PathBuf { icons_marker().with_file_name("small-icons") }
-/// Desktop icon size: the system's large (32 px, default) or small (16 px) icons with a tighter grid. Same icon indexes in both.
+thread_local! {
+    // the desktop's own image list for the sizes the system lists do not have (0 = the system's), and system icon -> its index there
+    static DESK_IL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static DESK_MAP: RefCell<std::collections::HashMap<i32, i32>> = RefCell::new(std::collections::HashMap::new());
+}
+/// Desktop icon size (winrust_common::deskicons): 16 and 32 px are the system's small and large icons; the larger ones are
+/// drawn from the shell's big icons into the desktop's own list, at the size itself. The grid grows with the icons.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn apply_icon_size(list: HWND) -> bool {
-    let small = small_marker().exists();
-    let mut fi: SHFILEINFOW = std::mem::zeroed();
-    let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | if small { SHGFI_SMALLICON } else { SHGFI_LARGEICON });
-    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il as isize);
-    let (cx, cy) = if small { (76, 64) } else { (88, 96) };
+    let px = winrust_common::deskicons::size();
+    let il = if px <= 32 {
+        let mut fi: SHFILEINFOW = std::mem::zeroed();
+        SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | if px <= 16 { SHGFI_SMALLICON } else { SHGFI_LARGEICON }) as isize
+    } else {
+        let mut cx = 0;
+        let mut cy = 0;
+        let cur = DESK_IL.get();
+        if cur != 0 { ImageList_GetIconSize(cur as _, &mut cx, &mut cy); }
+        if cur != 0 && cx == ui::sc(px) { cur } else { ImageList_Create(ui::sc(px), ui::sc(px), ILC_COLOR32, 64, 64) as isize }
+    };
+    if px > 32 && il != DESK_IL.get() || px <= 32 && DESK_IL.get() != 0 {
+        let old = DESK_IL.replace(if px > 32 { il } else { 0 });
+        DESK_MAP.with_borrow_mut(|m| m.clear());
+        put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il);
+        if old != 0 { ImageList_Destroy(old as _); }
+        InvalidateRect(list, ptr::null(), 1); // the rows ask for their images again (I_IMAGECALLBACK)
+    } else {
+        put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il);
+    }
+    let (cx, cy) = match px { 16 => (76, 64), 32 => (88, 96), p => (p + 56, p + 64) };
     let cy = fit_rows(desk_height(), ui::sc(cy));
     let old = put(list, LVM_GETITEMSPACING, 0, 0);
     put(list, LVM_SETICONSPACING, 0, ((cy as isize) << 16) | ui::sc(cx) as isize);
     put(list, LVM_GETITEMSPACING, 0, 0) != old // the grid changed: true
+}
+/// The image a desktop row shows for system icon `sys`: the system index itself, or its copy in the desktop's own list.
+fn desk_image(sys: i32) -> i32 {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let il = DESK_IL.get();
+    if il == 0 || sys < 0 { return sys; }
+    if let Some(i) = DESK_MAP.with_borrow(|m| m.get(&sys).copied()) { return i; }
+    let idx = unsafe {
+        let (mut cx, mut cy) = (0, 0);
+        ImageList_GetIconSize(il as _, &mut cx, &mut cy);
+        // the shell's 256 px icons, drawn down; the 48 px ones when they are enough
+        let kind = if cx <= 48 { SHIL_EXTRALARGE } else { SHIL_JUMBO };
+        let mut src: *mut std::ffi::c_void = ptr::null_mut();
+        const IID_IIMAGELIST: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+        SHGetImageList(kind as i32, &IID_IIMAGELIST, &mut src);
+        let hi = if src.is_null() { ptr::null_mut() } else { ImageList_GetIcon(src as _, sys, ILD_TRANSPARENT) };
+        if hi.is_null() { sys } else {
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: cx, biHeight: -cy, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
+            let mut bits = ptr::null_mut();
+            let bmp = CreateDIBSection(ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            let old = SelectObject(dc, bmp);
+            DrawIconEx(dc, 0, 0, hi, cx, cy, 0, ptr::null_mut(), DI_NORMAL);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DestroyIcon(hi);
+            let i = ImageList_Add(il as _, bmp, ptr::null_mut());
+            DeleteObject(bmp);
+            i
+        }
+    };
+    DESK_MAP.with_borrow_mut(|m| m.insert(sys, idx));
+    idx
 }
 fn icons_hidden() -> bool { icons_marker().exists() }
 fn set_icons_hidden(hide: bool) {
@@ -648,9 +703,12 @@ unsafe fn bg_menu(h: HWND) {
     if desk() {
         // Exibir: icon size (the chosen one dotted) and the icons on / off, as on the Windows desktop
         let view = CreatePopupMenu();
-        let small = small_marker().exists();
-        add(view, 14, t!("Крупные значки", "Large icons", ja: "大アイコン", pt: "Ícones grandes"), None, None, if small { Mark::None } else { Mark::Dot });
-        add(view, 15, t!("Мелкие значки", "Small icons", ja: "小アイコン", pt: "Ícones pequenos"), None, None, if small { Mark::Dot } else { Mark::None });
+        let px = winrust_common::deskicons::size();
+        let dot = |v: i32| if px == v { Mark::Dot } else { Mark::None };
+        add(view, 25, t!("Огромные значки", "Extra large icons", ja: "特大アイコン", pt: "Ícones muito grandes"), None, None, dot(72));
+        add(view, 24, t!("Крупные значки", "Large icons", ja: "大アイコン", pt: "Ícones grandes"), None, None, dot(48));
+        add(view, 14, t!("Обычные значки", "Medium icons", ja: "中アイコン", pt: "Ícones médios"), None, None, dot(32));
+        add(view, 15, t!("Мелкие значки", "Small icons", ja: "小アイコン", pt: "Ícones pequenos"), None, None, dot(16));
         menu::sep(view);
         add(view, 7, t!("Показывать значки рабочего стола", "Show desktop icons", ja: "デスクトップ アイコンの表示", pt: "Mostrar ícones da área de trabalho"), None, None, if icons_hidden() { Mark::None } else { Mark::Tick });
         add(m, 0, t!("Вид", "View", pt: "Exibir"), Some("\u{E8A9}"), Some(view), Mark::None);
@@ -692,11 +750,9 @@ unsafe fn bg_menu(h: HWND) {
             let k = group_marker();
             if id == 16 { let _ = fs::remove_file(&k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&k, "1"); }
         }
-        14 | 15 if (id == 15) != small_marker().exists() => { // large (14) / small (15); the grid changes with the size: icons are laid out again
-            let k = small_marker();
-            if id == 14 { let _ = fs::remove_file(&k); } else { let _ = fs::write(&k, "1"); }
-            apply_icon_size(ST.with_borrow(|st| st.list));
-            let _ = fs::remove_file(desk::pos_file());
+        14 | 15 | 24 | 25 => { // medium / small / large / extra large: the desktop window lays its icons out again on the message
+            let px = match id { 15 => 16, 14 => 32, 24 => 48, _ => 72 };
+            if px != winrust_common::deskicons::size() { winrust_common::deskicons::set_size(px); }
         }
         8..=11 => { // the saved cells are dropped: reload lays every icon out again, down the columns in sort order
             if id != 11 { SORT_COL.store([0, 1, 3][id as usize - 8], Relaxed); SORT_ASC.store(true, Relaxed); }
@@ -2173,6 +2229,29 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+thread_local! {
+    static W12_ICONS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0, 0]) }; // big, small
+}
+
+/// The window's icon (title bar, Alt+Tab, the bar): the W12 style's own File Explorer icon, else the program's.
+unsafe fn app_icon(h: HWND) {
+    unsafe {
+        let [big, small] = if w12::on() {
+            let mut ic = W12_ICONS.get();
+            if ic[0] == 0 {
+                ic = [winrust_common::w12icon::explorer(ui::sc(32)) as isize, winrust_common::w12icon::explorer(ui::sc(16)) as isize];
+                W12_ICONS.set(ic);
+            }
+            ic
+        } else {
+            let own = LoadIconW(GetModuleHandleW(ptr::null()), 1 as _) as isize;
+            [own, own]
+        };
+        SendMessageW(h, WM_SETICON, ICON_BIG as usize, big);
+        SendMessageW(h, WM_SETICON, ICON_SMALL as usize, small);
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if m == winrust_common::style::msg() {
@@ -2192,7 +2271,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 InvalidateRect(h, ptr::null(), 1);
             } else {
                 ui::restyle(h);
+                app_icon(h);
             }
+            return 0;
+        }
+        if desk() && m == winrust_common::deskicons::msg() {
+            // another icon size (the desktop's menu or rust-settings): the grid changes with it, every icon is laid out again
+            apply_icon_size(ST.with_borrow(|st| st.list));
+            let _ = fs::remove_file(desk::pos_file());
+            reload(h);
             return 0;
         }
         // the file manager has no title bar: its tab row is one (minimize / maximize / close sit there, see ui::nc_calc)
@@ -2450,7 +2537,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 };
                             } else if it.mask & LVIF_IMAGE != 0 {
                                 if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
-                                it.iImage = r.icon;
+                                it.iImage = if desk() { desk_image(r.icon) } else { r.icon };
                             }
                         });
                     }
@@ -2745,6 +2832,7 @@ fn main() {
         } else {
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
             let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
+            app_icon(win);
             match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {

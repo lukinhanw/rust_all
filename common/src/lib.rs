@@ -9,6 +9,7 @@ use std::{
     sync::atomic::{AtomicU8, Ordering::Relaxed},
 };
 
+pub mod deskicons; // the size of the desktop's icons
 pub mod desktop;
 pub mod dpi;
 pub mod fg;
@@ -22,6 +23,7 @@ pub mod reg;
 pub mod search;
 pub mod settings;
 pub mod style;
+pub mod w12icon; // the W12 style's own File Explorer icon
 pub mod wallpaper;
 
 /// Console programs print the UI language, and Rust writes UTF-8: a console decodes those bytes with its output code page,

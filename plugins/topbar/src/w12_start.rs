@@ -130,7 +130,14 @@ unsafe fn big_icon(path: &[u16], px: i32) -> HICON {
     if let Some(h) = BIG.with_borrow(|m| m.get(&key).copied()) {
         return h as HICON;
     }
-    let mut ic = item_icon(&resolve_cmd(&wstr(path)), px);
+    let cmd = resolve_cmd(&wstr(path));
+    // File Explorer (its own entry or a shortcut to it) wears the style's own icon
+    if crate::w12::is_explorer(&cmd) || crate::w12::is_explorer(&lnk_target(path)) {
+        let ic = crate::w12::explorer_icon(px);
+        BIG.with_borrow_mut(|m| m.insert(key, ic as isize));
+        return ic;
+    }
+    let mut ic = item_icon(&cmd, px);
     if ic.is_null() {
         ic = lnk_icon(path, &lnk_target(path));
     }

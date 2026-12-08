@@ -120,6 +120,22 @@ pub(crate) fn explorer_cmd() -> String {
     program_files(r"rust-explorer\rust-explorer.exe").unwrap_or_else(|| expand_env(r"%windir%\explorer.exe"))
 }
 
+/// The style's own File Explorer icon at `px` (cached).
+pub(crate) unsafe fn explorer_icon(px: i32) -> HICON {
+    if let Some((h, _)) = ICONS.with_borrow(|m| m.get(&(2, 0, px)).cloned()) {
+        return h as HICON;
+    }
+    let ic = winrust_common::w12icon::explorer(px);
+    ICONS.with_borrow_mut(|m| m.insert((2, 0, px), (ic as isize, String::new())));
+    ic
+}
+
+/// A program that is File Explorer (WinRust's or Windows'), by its path or file name.
+pub(crate) fn is_explorer(exe: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    KNOWN[1].exes.contains(&name.as_str())
+}
+
 /// Icon of system app `k` at `px`, and what opens it; null when the app is not on this PC (cached).
 unsafe fn sys_icon(k: usize, px: i32) -> (HICON, String) {
     if let Some((h, c)) = ICONS.with_borrow(|m| m.get(&(0, k, px)).cloned()) {
@@ -128,7 +144,7 @@ unsafe fn sys_icon(k: usize, px: i32) -> (HICON, String) {
     let a = &KNOWN[k];
     let found = if k == 1 {
         let e = explorer_cmd();
-        (item_icon(&e, px), e)
+        (explorer_icon(px), e)
     } else if k == 0 {
         // Settings: the system gear; WinRust's own Settings window opens for "ms-settings:" when it is installed
         let id = format!(r"shell:AppsFolder\{}", a.aumid);
@@ -160,7 +176,7 @@ unsafe fn quick_icon(k: usize, px: i32) -> HICON {
             let ic = item_icon(id, px);
             if ic.is_null() { item_icon(&expand_env(r"%windir%\notepad.exe"), px) } else { ic }
         }
-        1 => item_icon(&explorer_cmd(), px),
+        1 => explorer_icon(px),
         3 => {
             let ic = item_icon(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", px);
             if ic.is_null() { item_icon(&expand_env(r"%windir%\System32\cmd.exe"), px) } else { ic }
@@ -558,6 +574,8 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 None => bt.icon,
             };
             let ic = if ic.is_null() { bt.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
+            // File Explorer, a window or a pin of it, wears the style's own icon
+            let ic = if sys_of(bt) == Some(1) { explorer_icon(icon_px()) } else { ic };
             let key = bt.pin.map(|p| -(p as isize) - 1).or_else(|| bt.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let isz = (icon_px().min(b - a - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() && isz > 0 {

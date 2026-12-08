@@ -17,12 +17,14 @@
 extern crate winrust_common;
 mod audio;
 mod bt;
+mod cursors;
 mod display;
 mod ext;
 mod net;
 mod power;
 mod sys;
 mod wifi;
+mod w12; // W12: Windows 11, only better
 mod wu;
 mod wxp;
 use std::{
@@ -96,6 +98,27 @@ enum Op {
     Air,    // airplane mode
     UiLang, // the language of every WinRust program
     WxpGroup, // group taskbar windows (Super WXP only)
+    DeskIcons, // the size of the desktop's icons
+    Cursors,   // the mouse pointers: Windows' or one of the W12 sets
+}
+
+fn desk_icon_names() -> [&'static str; 4] {
+    [
+        t!("Мелкие", "Small", ja: "小", pt: "Pequenos", zh: "小"),
+        t!("Обычные", "Medium", ja: "中", pt: "Médios", zh: "中等"),
+        t!("Крупные", "Large", ja: "大", pt: "Grandes", zh: "大"),
+        t!("Огромные", "Extra large", ja: "特大", pt: "Muito grandes", zh: "超大"),
+    ]
+}
+
+fn desk_icon_text() -> String {
+    let px = winrust_common::deskicons::size();
+    let i = winrust_common::deskicons::SIZES.iter().position(|&v| v == px).unwrap_or(1);
+    desk_icon_names()[i].to_string()
+}
+
+fn cursor_text() -> String {
+    cursors::names()[cursors::current()].to_string()
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -277,7 +300,7 @@ fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::DeskIcons | Op::Cursors)
         || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
@@ -285,6 +308,11 @@ fn listed(op: Op) -> bool {
 fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     let list = match op {
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
+        Op::DeskIcons => {
+            let px = winrust_common::deskicons::size();
+            (desk_icon_names().iter().map(|s| s.to_string()).collect(), winrust_common::deskicons::SIZES.iter().position(|&v| v == px))
+        }
+        Op::Cursors => (cursors::names().iter().map(|s| s.to_string()).collect(), Some(cursors::current())),
         Op::Res => {
             let (modes, c) = (display::modes(), display::current()?);
             let r = display::resolutions(&modes);
@@ -344,6 +372,20 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         (Op::Orient, _) if display::orientation() != Some(i as u32) && display::set_orientation(i as u32, false) => confirm(),
         (Op::Scale, _) => drop(display::set_scale_index(i)),
         (Op::Monitor, _) => display::select_monitor(i),
+        (Op::DeskIcons, _) => {
+            if let Some(&px) = winrust_common::deskicons::SIZES.get(i) {
+                if px != winrust_common::deskicons::size() {
+                    winrust_common::deskicons::set_size(px);
+                }
+            }
+        }
+        (Op::Cursors, _) => {
+            if i != cursors::current() {
+                if let Err(e) = cursors::apply(i) {
+                    note(e);
+                }
+            }
+        }
         (Op::UiLang, _) => {
             if let Some(&l) = LANGS.get(i) {
                 if l != lang!() {
@@ -720,6 +762,9 @@ fn pages() -> Vec<Page> {
                     toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
                     toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果"), PERSONALIZE, "EnableTransparency", 1, 1),
                     toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
+                    head(t!("Рабочий стол и указатель", "Desktop and pointer", ja: "デスクトップとポインター", pt: "Área de trabalho e ponteiro", zh: "桌面和指针")),
+                    Row::Cycle(t!("Значки рабочего стола", "Desktop icons", ja: "デスクトップ アイコン", pt: "Ícones da área de trabalho", zh: "桌面图标").into(), desk_icon_text, Op::DeskIcons),
+                    Row::Cycle(t!("Указатели мыши", "Mouse pointers", ja: "マウス ポインター", pt: "Ponteiros do mouse", zh: "鼠标指针").into(), cursor_text, Op::Cursors),
                 ];
                 if wxp::on() {
                     pers_rows.push(head("Super WXP"));
@@ -790,6 +835,9 @@ fn theme() -> Theme {
             off: rgb(196, 212, 232),
             square: false,
         };
+    }
+    if w12::on() {
+        return Theme { bg: w12::BG, side: w12::BG, card: w12::CARD, sep: w12::RIM, hover: w12::HOVER, sel: w12::SEL, accent: w12::ACCENT, fg: w12::INK, dim: w12::DIM, off: w12::OFF, square: false };
     }
     let p = winrust_common::style::pal();
     let up = |t: f32| mix(p.bg, p.text, t);
@@ -877,11 +925,34 @@ const NAV_H: i32 = 40;
 const COL_MAX: i32 = 760;
 
 fn nav_top() -> i32 {
-    if wxp::on() { wxp::TITLE_H + wxp::NAV_TOP } else { NAV_TOP }
+    if wxp::on() {
+        wxp::TITLE_H + wxp::NAV_TOP
+    } else if w12::on() {
+        w12::NAV_TOP
+    } else {
+        NAV_TOP
+    }
 }
 
 fn rows_top() -> i32 {
-    if wxp::on() { wxp::TITLE_H + wxp::ROWS_TOP } else { ROWS_TOP }
+    if wxp::on() {
+        wxp::TITLE_H + wxp::ROWS_TOP
+    } else if w12::on() {
+        w12::ROWS_TOP
+    } else {
+        ROWS_TOP
+    }
+}
+
+/// Window chrome drawn by the program (Super WXP, W12): the caption button under client (x, y).
+fn cap_hit(cw: i32, dpi: i32, x: i32, y: i32) -> Option<usize> {
+    if wxp::on() {
+        wxp::cap_hit(cw, dpi, x, y)
+    } else if w12::on() {
+        w12::cap_hit(cw, dpi, x, y)
+    } else {
+        None
+    }
 }
 
 /// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
@@ -1000,10 +1071,15 @@ unsafe fn paint(hwnd: HWND) {
             let inset = |r: RECT, n: i32| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
             let [body, title, icon, small, section, icon_s, body_bold] = a.fonts;
             let is_wxp = wxp::on();
+            let is_w12 = w12::on();
             // a switch at the right end of `inner`: None is drawn disabled
             let switch = |inner: RECT, r: RECT, on: Option<bool>| {
                 if is_wxp {
                     wxp::paint_switch(mem, r, inner, a.dpi, on);
+                    return;
+                }
+                if is_w12 {
+                    w12::paint_switch(mem, r, inner, a.dpi, on);
                     return;
                 }
                 let (w, h) = (p(42), p(24));
@@ -1028,6 +1104,20 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 let win_title = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置");
                 wxp::paint_titlebar(mem, cw, a.dpi, win_title, IsZoomed(hwnd) != 0, a.cap_hover, body_bold, icon_s);
+            } else if is_w12 {
+                let win_title = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置");
+                w12::paint_frame(mem, cw, ch, a.dpi, p(SIDE), win_title, IsZoomed(hwnd) != 0, a.cap_hover, small, icon_s);
+                let user = std::env::var("USERNAME").unwrap_or_default();
+                let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+                w12::paint_profile(mem, a.dpi, p(SIDE), &user, &host, body_bold, small, title);
+                let nt = nav_top();
+                for (i, nav_pg) in a.pages.iter().enumerate() {
+                    let r = RECT { left: p(10), top: p(nt + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(nt + NAV_H * (i as i32 + 1) - 2) };
+                    let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
+                    w12::paint_nav_item(mem, r, a.dpi, &nav_pg.title, glyph, tile, i == a.page, a.nav_hover == Some(i), body, body_bold, icon_s);
+                }
+                let (glyph, tile) = ICONS.get(a.page).copied().unwrap_or(("", t.dim));
+                w12::paint_page_head(mem, a.dpi, cl, cr, &pg.title, glyph, tile, title, icon);
             } else {
                 shape(mem, rc, t.bg, 0);
                 // sidebar: one surface with the title bar, a hairline to the content
@@ -1069,6 +1159,8 @@ unsafe fn paint(hwnd: HWND) {
                 if let Row::Header(s) = row {
                     if is_wxp {
                         wxp::paint_header_bar(mem, r, a.dpi, s, section);
+                    } else if is_w12 {
+                        text(mem, body_bold, s, RECT { left: cl + p(4), top: r.bottom - p(32), right: cr, bottom: r.bottom - p(8) }, t.fg, DT_LEFT);
                     } else {
                         text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
                     }
@@ -1078,6 +1170,10 @@ unsafe fn paint(hwnd: HWND) {
                 if is_wxp {
                     let has_header = i > 0 && is_head(i - 1);
                     wxp::paint_card_row_bg(mem, r, a.dpi, first, has_header, last, a.hover == Some(i));
+                } else if is_w12 {
+                    // the arrangement picture spans its four slots: no separators inside it
+                    let sep = !matches!(row, Row::Arrange(k) if *k > 0);
+                    w12::paint_row_bg(mem, r, a.dpi, first, last, sep, a.hover == Some(i));
                 } else {
                     // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
                     // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
@@ -1188,7 +1284,9 @@ unsafe fn paint(hwnd: HWND) {
                         let bx = RECT { left: r.left + p(16), top: top + p(10), right: r.right - p(16), bottom: top + p(ROW_H * 4) - p(10) };
                         let sv = SaveDC(mem);
                         IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
-                        shape(mem, RECT { left: r.left, top, right: r.right, bottom: top + p(ROW_H * 4) }, t.card, 0);
+                        if !is_w12 {
+                            shape(mem, RECT { left: r.left, top, right: r.right, bottom: top + p(ROW_H * 4) }, t.card, 0);
+                        }
                         let map = arr_map(&a.layout, bx);
                         let sel = display::selected_index();
                         for (j, m) in a.layout.iter().enumerate() {
@@ -1216,6 +1314,8 @@ unsafe fn paint(hwnd: HWND) {
                         let cy = (r.top + r.bottom) / 2;
                         if is_wxp {
                             wxp::paint_slider(mem, l, rt, cy, a.dpi, v);
+                        } else if is_w12 {
+                            w12::paint_slider(mem, l, rt, cy, a.dpi, v);
                         } else {
                             let h = p(4);
                             shape(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, t.off, rd(h));
@@ -1780,10 +1880,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         match msg {
-            WM_NCCALCSIZE if wp != 0 && wxp::on() => return wxp::nc_calc(hwnd, lp),
+            WM_NCCALCSIZE if wp != 0 && (wxp::on() || w12::on()) => return wxp::nc_calc(hwnd, lp),
             WM_NCHITTEST if wxp::on() => {
                 let dpi = APP.with_borrow(|a| a.dpi);
                 return wxp::nc_hit(hwnd, lp, dpi, DefWindowProcW(hwnd, msg, wp, lp));
+            }
+            WM_NCHITTEST if w12::on() => {
+                let dpi = APP.with_borrow(|a| a.dpi);
+                return w12::nc_hit(hwnd, lp, dpi, DefWindowProcW(hwnd, msg, wp, lp));
             }
             WM_PAINT => {
                 paint(hwnd);
@@ -1959,8 +2063,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let side = a.dpi * SIDE / 96;
                     let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))));
                     let mut chg = std::mem::replace(&mut a.hover, now) != now;
-                    if wxp::on() {
-                        let ch_now = wxp::cap_hit(rc.right, a.dpi, x, y);
+                    if wxp::on() || w12::on() {
+                        let ch_now = cap_hit(rc.right, a.dpi, x, y);
                         chg |= std::mem::replace(&mut a.cap_hover, ch_now) != ch_now;
                         let nt = a.dpi * nav_top() / 96;
                         let nh = a.dpi * NAV_H / 96;
@@ -2010,9 +2114,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetClientRect(hwnd, &mut rc);
                 // an open list takes the click: an item is chosen, anywhere else only closes it
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                if wxp::on() {
+                {
                     let dpi = APP.with_borrow(|a| a.dpi);
-                    if let Some(cap) = wxp::cap_hit(rc.right, dpi, x, y) {
+                    if let Some(cap) = cap_hit(rc.right, dpi, x, y) {
                         match cap {
                             0 => { ShowWindow(hwnd, SW_MINIMIZE); }
                             1 => { ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE }); }
@@ -2160,8 +2264,10 @@ fn main() {
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
-        let dpi = GetDpiForSystem() as i32;
-        let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
+        // `--scale 1.5` draws at that scale instead of the system's (to check a look at another DPI)
+        let forced = std::env::args().skip_while(|a| a != "--scale").nth(1).and_then(|v| v.parse::<f32>().ok()).filter(|v| (0.5..=4.0).contains(v));
+        let dpi = forced.map_or(GetDpiForSystem() as i32, |s| (s * 96.0).round() as i32);
+        let start = std::env::args().nth(1).filter(|a| !a.starts_with("--")).map_or(0, |a| page_for(&a));
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
         refresh_fonts();
