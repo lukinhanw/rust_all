@@ -1817,7 +1817,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
             wxp::paint_start_frame(dc, cr);
             let q = QUERY.with_borrow(|q| q.clone());
             let kb_hot = hot(Act::Keyboard);
-            wxp::paint_start_header(dc, w, &q, SELALL.get(), kb_hot, [f_txt, f_small, f_glyph, f_title]);
+            // the wxp painters take the panel's real size in px (`w` / `h` here are logical: only r() scales them)
+            wxp::paint_start_header(dc, cr.right, &q, SELALL.get(), kb_hot, [f_txt, f_small, f_glyph, f_title]);
             wxp::paint_start_left_head(
                 dc,
                 WXP_ALL.get(),
@@ -1877,8 +1878,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
             }
             drop(apps);
-            wxp::paint_start_right(dc, w, hot_id, [f_txt, f_small, f_glyph, f_semi]);
-            wxp::paint_start_footer(dc, w, h, CONFIRM.get(), hot_pow, f_txt, f_small, f_glyph);
+            wxp::paint_start_right(dc, cr.right, hot_id, [f_txt, f_small, f_glyph, f_semi]);
+            wxp::paint_start_footer(dc, cr.right, cr.bottom, CONFIRM.get(), hot_pow, f_txt, f_small, f_glyph);
         }
         Kind::Start => {
             surface(dc, r(20, 20, w - 20, 56), card, sc(36));
