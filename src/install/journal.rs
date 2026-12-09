@@ -83,7 +83,12 @@ fn restore(e: &Entry) -> Result<(), String> {
     match e {
         // the change itself may have failed: a value that is not there is already restored
         Entry::Reg { key, name, old: None } => run("reg", &["delete", key, "/v", name, "/f"]).or_else(|e| if reg_get(key, name).is_none() { Ok(()) } else { Err(e) }),
-        Entry::Reg { key, name, old: Some((ty, d)) } => run("reg", &["add", key, "/v", name, "/t", ty, "/d", d, "/f"]),
+        Entry::Reg { key, name, old: Some((ty, d)) } => run("reg", &["add", key, "/v", name, "/t", ty, "/d", d, "/f"]).or_else(|e| {
+            // UCPD denies this cosmetic value: never block uninstall (#299)
+            if name != "SearchboxTaskbarMode" { return Err(e); }
+            soft(name, Err(e));
+            Ok(())
+        }),
         // stripped builds may have lost the service since: nothing to restore
         Entry::Svc { name, mode } => run("sc.exe", &["config", name, "start=", mode]).or_else(|e| if run("sc.exe", &["query", name]).is_err() { Ok(()) } else { Err(e) }),
     }

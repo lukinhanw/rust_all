@@ -67,6 +67,30 @@ fn xy(l: isize) -> (i32, i32) {
     ((l & 0xFFFF) as i16 as i32, ((l >> 16) & 0xFFFF) as i16 as i32)
 }
 
+/// Если диспетчер уже запущен (именованный мьютекс жив), показывает его окно (даже спрятанное в трей) и возвращает true.
+/// Мьютекс держится до конца процесса: его хэндл намеренно не закрываем.
+fn bring_running_forward(hidden: bool) -> bool {
+    use winapi::um::{errhandlingapi::GetLastError, synchapi::CreateMutexW};
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    unsafe {
+        CreateMutexW(std::ptr::null_mut(), 0, w("Local\\RTaskMgrWindow").as_ptr());
+        if GetLastError() != winapi::shared::winerror::ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        if hidden {
+            return true; // автозагрузка, а диспетчер уже открыт: второй значок в трее не нужен
+        }
+        let title = w(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"));
+        let h = FindWindowW(w("NativeWindowsGuiWindow").as_ptr(), title.as_ptr());
+        if h.is_null() {
+            return false; // окна не нашли (у первой копии другой язык): лучше второе окно, чем никакого
+        }
+        ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
+        winrust_common::fg::force(h as _); // a plain SetForegroundWindow is refused over another app's window (#272)
+        true
+    }
+}
+
 fn main() {
     if let Some(i) = std::env::args().position(|a| a == "--net-selftest")
         && let Some(out) = std::env::args().nth(i + 1) {
@@ -110,6 +134,9 @@ fn main() {
         sys::start_real_taskmgr(&fallback_args, true);
     }));
     let hidden = args.iter().any(|a| a == "--tray") || (sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok()); // запуск из автозагрузки: сразу в трей
+    if bring_running_forward(hidden) {
+        return; // одно окно, как у системного диспетчера: каждый Ctrl+Shift+Esc не плодит копии (#172)
+    }
     nwg::enable_visual_styles();
     nwg::init().expect("не удалось инициализировать Win32");
     let scale = nwg::scale_factor();
@@ -311,5 +338,9 @@ fn main() {
             _ => {}
         }
     });
+    // started by a hotkey or another process: Windows may keep it behind the app in front (#272)
+    if app.win.visible() && let Some(h) = app.win.handle.hwnd() {
+        winrust_common::fg::force(h as _);
+    }
     nwg::dispatch_thread_events();
 }

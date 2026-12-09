@@ -23,9 +23,10 @@ pub(crate) unsafe fn read_volume() {
 }
 
 pub(crate) unsafe fn set_volume(v: i32) {
+    EP.set(None); // the default device may have changed since (headphones): set the one that plays now
     if let Some(e) = endpoint() {
         let _ = e.SetMasterVolumeLevelScalar(v.clamp(0, 100) as f32 / 100.0, null());
-        let _ = e.SetMute(false, null());
+        let _ = e.SetMute(v <= 0, null()); // some drivers still play at 0 (#340)
         read_volume();
     }
 }
@@ -34,7 +35,7 @@ pub(crate) unsafe fn add_volume(delta: i32) {
     if let Some(e) = endpoint() {
         let v = (VOL.get().0.max(0) + delta).clamp(0, 100);
         let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
-        let _ = e.SetMute(false, null());
+        let _ = e.SetMute(v == 0, null());
         read_volume();
     }
 }
@@ -70,9 +71,15 @@ pub(crate) unsafe fn read_wifi() {
             for i in 0..l.dwNumberOfItems as usize {
                 let ifc = &*l.InterfaceInfo.as_ptr().add(i);
                 let (mut size, mut data) = (0u32, null_mut());
-                if ifc.isState == wlan_interface_state_connected && WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
+                if ifc.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                if WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
                     q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
                     WlanFreeMemory(data);
+                } else {
+                    // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
+                    q = q.max(100);
                 }
             }
             WlanFreeMemory(list as *const _);
@@ -80,10 +87,14 @@ pub(crate) unsafe fn read_wifi() {
     }
     WIFI.set(q);
     // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
-    use windows_sys::Win32::{NetworkManagement::IpHelper::GetNetworkConnectivityHint, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
+    use windows_sys::Win32::{Foundation::FARPROC, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
+    type Hint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
+    // looked up at run time: before Windows 10 2004 a static import stops the whole bar from loading (#318)
+    static HINT: std::sync::OnceLock<FARPROC> = std::sync::OnceLock::new();
+    let get = *HINT.get_or_init(|| GetProcAddress(LoadLibraryW(wide("iphlpapi.dll").as_ptr()), c"GetNetworkConnectivityHint".as_ptr().cast()));
     let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
     // a failed call (old Windows) counts as online: never show "no internet" on a guess
-    INET.set(GetNetworkConnectivityHint(&mut hint) != 0 || {
+    INET.set(get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
         let lvl = hint.ConnectivityLevel;
         lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
     });

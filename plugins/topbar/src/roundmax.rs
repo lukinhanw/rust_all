@@ -15,7 +15,7 @@ use windows_sys::Win32::{
 };
 
 /// Posted to the bar by the event thread: the window in `wp` was just maximized.
-pub(crate) const ROUND_MAX: u32 = WM_APP + 19;
+pub(crate) const ROUND_MAX: u32 = WM_APP + 21;
 
 /// The margin (logical px) a zoomed window keeps from the menu bar and the screen's sides.
 const GAP: i32 = 8;

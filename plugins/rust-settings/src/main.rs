@@ -2,8 +2,8 @@
 // rust-settings [page]   A small Settings window that does not need Explorer or the Store Settings app.
 // Pages: Display (resolution, refresh rate, scale, orientation, HDR, night light, arrangement of several displays by dragging), Sound (output/input
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
-// radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; VPN; proxy), Bluetooth (radio,
-// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, About.
+// radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
+// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About.
 // `page` is a name or an ms-settings: address; anything unknown opens the first page. Esc closes, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
@@ -20,6 +20,8 @@ mod bt;
 mod cursors;
 mod display;
 mod ext;
+mod hotspot;
+mod menu;
 mod net;
 mod power;
 mod sys;
@@ -69,6 +71,8 @@ enum Row {
     /// A visible Wi-Fi network and its status text: a click connects (asking for a password when it has no profile),
     /// a right click disconnects or forgets a saved one.
     Wifi(wifi::Net, String),
+    /// A right-click menu extension: its switch blocks or unblocks the CLSID.
+    Menu(menu::Entry),
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +100,9 @@ enum Op {
     Pac,    // asks for the proxy script address
     Bt,     // Bluetooth radio
     Air,    // airplane mode
+    Hot,    // mobile hotspot on/off
+    HotName, // asks for the hotspot's network name
+    HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
     WxpGroup, // group taskbar windows (Super WXP only)
     DeskIcons, // the size of the desktop's icons
@@ -127,7 +134,7 @@ fn cursor_text() -> String {
 }
 
 /// The languages the drop-down offers, in the order it shows them.
-const LANGS: [winrust_common::Lang; 5] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh];
+const LANGS: [winrust_common::Lang; 6] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh, winrust_common::Lang::Cs];
 
 fn lang_text() -> String {
     lang!().name().to_string()
@@ -142,6 +149,8 @@ enum Cmd {
     BtPair(String),
     BtUnpair(String),
     BtScan,
+    AppsSort,
+    BtFiles(&'static str), // fsquirt.exe -send / -receive
     Check,
     Install,
     Wallpaper,
@@ -212,6 +221,9 @@ enum Prompt {
     EapPass(wifi::Net, String),
     /// The network and whether it is a hidden one (then an empty password means an open network).
     Key(wifi::Net, bool),
+    /// The mobile hotspot's network name / password.
+    HotName,
+    HotPass,
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -237,7 +249,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 9] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["about"]];
+const PAGE_KEYS: [&[&str]; 10] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"]];
 
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 fn page_for(arg: &str) -> usize {
@@ -404,16 +416,16 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             if let Some(&l) = LANGS.get(i) {
                 if l != lang!() {
                     let written = winrust_common::set_lang(l);
-                    // the titles and rows of this window are read again right away; the other programs read lang.txt when they start
+                    // the titles and rows of this window are read again right away; the other programs follow the broadcast
                     APP.with_borrow_mut(|a| a.pages = pages());
                     unsafe { refresh_page(hwnd) };
                     note(if written {
                         t!(
-                            "Язык изменён. Перезапустите программы WinRust (или выйдите из системы), чтобы он применился везде.",
-                            "Language changed. Restart the WinRust programs (or sign out) to apply it everywhere.",
-                            ja: "言語を変更しました。すべてに反映するには WinRust の各プログラムを再起動 (またはサインアウト) してください。",
-                            pt: "Idioma alterado. Reinicie os programas da WinRust (ou saia da sessão) para aplicá-lo em todos.",
-                            zh: "语言已切换。请重启 WinRust 程序（或注销后重新登录），让所有程序都生效。"
+                            "Язык изменён во всех программах WinRust.",
+                            "Language changed in every WinRust program.",
+                            ja: "すべての WinRust プログラムの言語を変更しました。",
+                            pt: "Idioma alterado em todos os programas da WinRust.",
+                            zh: "所有 WinRust 程序的语言都已切换。"
                         )
                     } else {
                         t!(
@@ -504,6 +516,18 @@ fn air_on() -> Option<bool> {
     bt::state().air
 }
 
+fn hot_on() -> Option<bool> {
+    hotspot::state().on
+}
+
+fn hot_name() -> String {
+    hotspot::state().ssid
+}
+
+fn hot_pass() -> String {
+    hotspot::state().pass
+}
+
 fn screen_text() -> String {
     power::timeout_text(power::Timeout::Screen)
 }
@@ -516,6 +540,7 @@ const NET_PAGE: usize = 3;
 const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
+const MENU_PAGE: usize = 8;
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -590,9 +615,23 @@ fn network_rows() -> Vec<Row> {
             let note = wifi_note(&n);
             rows.push(Row::Wifi(n, note));
         }
+        if wifi::DENIED.load(std::sync::atomic::Ordering::Relaxed) {
+            rows.push(Row::Info(t!("Список сетей скрыт Windows", "Windows hides the networks", ja: "Windows がネットワークを非表示にしています", pt: "O Windows oculta as redes", zh: "Windows 隐藏了网络列表").into(), t!("включите геолокацию для приложений", "turn on location for desktop apps", ja: "アプリの位置情報を有効にしてください", pt: "ative a localização para aplicativos", zh: "请为桌面应用开启定位").into()));
+        }
         if radio.is_some_and(|r| r.0 && r.1) {
             rows.push(Row::Cycle(t!("Другая сеть…", "Other network…", ja: "その他のネットワーク…", pt: "Outra rede…", zh: "其他网络…").into(), String::new, Op::Hidden));
         }
+    }
+    rows.push(Row::Header(t!("Мобильная точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点").into()));
+    let hs = hotspot::state();
+    let label = if hs.on.is_some() { t!("Раздавать интернет по Wi-Fi", "Share the internet over Wi-Fi", ja: "Wi-Fi でインターネットを共有", pt: "Compartilhar a internet por Wi-Fi", zh: "通过 Wi-Fi 共享网络") } else { t!("Точка доступа: нет подключения к интернету для раздачи", "Hotspot: no internet connection to share", ja: "ホットスポット: 共有できるインターネット接続がありません", pt: "Hotspot: sem conexão com a internet para compartilhar", zh: "移动热点：没有可共享的互联网连接") };
+    rows.push(Row::Switch(label.into(), hot_on, Op::Hot));
+    if hs.on.is_some() {
+        rows.push(Row::Cycle(t!("Имя сети", "Network name", ja: "ネットワーク名", pt: "Nome da rede", zh: "网络名称").into(), hot_name, Op::HotName));
+        rows.push(Row::Cycle(t!("Пароль сети", "Network password", ja: "ネットワーク パスワード", pt: "Senha da rede", zh: "网络密码").into(), hot_pass, Op::HotPass));
+    }
+    if !hs.note.is_empty() {
+        rows.push(Row::Info(t!("Последняя ошибка", "Last error", ja: "最後のエラー", pt: "Último erro", zh: "上次错误").into(), hs.note));
     }
     rows.push(Row::Header("VPN".into()));
     let vpns = ext::vpns();
@@ -701,13 +740,34 @@ fn bt_rows() -> Vec<Row> {
         for d in s.nearby.iter().filter(|d| !s.paired.iter().any(|p| p.id == d.id)) {
             rows.push(Row::Item(d.name.clone(), t!("Сопрячь", "Pair", ja: "ペアリング", pt: "Parear", zh: "配对").into(), Cmd::BtPair(d.id.clone())));
         }
+        // Explorer's tray icon for this is gone without Explorer (#341)
+        rows.push(head(t!("Передача файлов", "File transfer", ja: "ファイル転送", pt: "Transferência de arquivos", zh: "文件传输")));
+        rows.push(Row::Item(t!("Отправить файлы", "Send files", ja: "ファイルを送信", pt: "Enviar arquivos", zh: "发送文件").into(), String::new(), Cmd::BtFiles("-send")));
+        rows.push(Row::Item(t!("Получить файлы", "Receive files", ja: "ファイルを受信", pt: "Receber arquivos", zh: "接收文件").into(), String::new(), Cmd::BtFiles("-receive")));
     }
     rows
 }
 
+static BY_DATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Version, size and install date, whatever of them the program registered (#357).
+fn app_info(a: &ext::App) -> String {
+    let size = if a.kb == 0 { String::new() } else { format!("{:.1} MB", a.kb as f64 / 1024.0) };
+    let d = &a.date;
+    let date = if d.len() == 8 && d.bytes().all(|c| c.is_ascii_digit()) { format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]) } else { String::new() };
+    [a.version.clone(), size, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 fn apps_rows(list: &[ext::App]) -> Vec<Row> {
     let mut rows = vec![Row::Header(tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", list.len()))];
-    rows.extend(list.iter().take(400).map(|a| Row::Item(a.name.clone(), a.version.clone(), Cmd::Uninstall(a.uninstall.clone()))));
+    let by_date = BY_DATE.load(std::sync::atomic::Ordering::Relaxed);
+    let order = if by_date { t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期") } else { t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称") };
+    rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式").into(), order.into(), Cmd::AppsSort));
+    let mut list: Vec<&ext::App> = list.iter().collect();
+    if by_date {
+        list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
+    }
+    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))));
     rows
 }
 
@@ -735,6 +795,16 @@ fn wu_rows() -> Vec<Row> {
     rows
 }
 
+fn menu_rows() -> Vec<Row> {
+    let list = menu::entries();
+    let mut rows = vec![
+        Row::Header(t!("Пункты программ в меню правой кнопки", "What programs add to the right-click menu", ja: "プログラムが右クリック メニューに追加する項目", pt: "O que os programas adicionam ao menu do botão direito", zh: "程序添加到右键菜单的项目").into()),
+        Row::Info(t!("Когда подействует", "Takes effect", ja: "反映されるタイミング", pt: "Quando vale", zh: "生效时间").into(), t!("после перезапуска проводника или входа", "after the file manager restarts or you sign in again", ja: "ファイル マネージャーの再起動か再サインイン後", pt: "após reiniciar o gerenciador de arquivos ou entrar de novo", zh: "重启文件管理器或重新登录后").into()),
+    ];
+    rows.extend(list.into_iter().map(Row::Menu));
+    rows
+}
+
 /// The rows of the pages that change by themselves; the others are built once.
 fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
     match page {
@@ -745,6 +815,7 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         BT_PAGE => Some(bt_rows()),
         APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
         WU_PAGE => Some(wu_rows()),
+        MENU_PAGE => Some(menu_rows()),
         _ => None,
     }
 }
@@ -798,6 +869,7 @@ fn pages() -> Vec<Page> {
                 pers_rows
             },
         },
+        Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Menu do botão direito", zh: "右键菜单").into(), rows: menu_rows() },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于").into(),
             rows: vec![
@@ -819,7 +891,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
-/// The colours of the shared WinRust style (the topbar gear menu picks it), derived once per paint: quiet surfaces a few
+/// The colours of the shared WinRust style (the topbar settings window picks it), derived once per paint: quiet surfaces a few
 /// percent lighter than the background, hairline separators, one accent.
 struct Theme {
     bg: u32,
@@ -863,7 +935,7 @@ fn theme() -> Theme {
 use winrust_common::style::rgb;
 
 /// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 9] = [
+const ICONS: [(&str, u32); 10] = [
     ("\u{E7F4}", rgb(10, 132, 255)),
     ("\u{E767}", rgb(255, 55, 95)),
     ("\u{E7E8}", rgb(48, 209, 88)),
@@ -872,6 +944,7 @@ const ICONS: [(&str, u32); 9] = [
     ("\u{E71D}", rgb(255, 159, 10)),
     ("\u{E895}", rgb(52, 199, 89)),
     ("\u{E771}", rgb(191, 90, 242)),
+    ("\u{E8FD}", rgb(255, 159, 10)),
     ("\u{E946}", rgb(142, 142, 147)),
 ];
 
@@ -1211,6 +1284,10 @@ unsafe fn paint(hwnd: HWND) {
                 let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
                 match row {
                     Row::Header(_) => {}
+                    Row::Menu(e) => {
+                        text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
+                        switch(inner, r, Some(e.on));
+                    }
                     Row::Toggle { label, key, name, on_when, default } => {
                         text(mem, body, label, inner, t.fg, DT_LEFT);
                         switch(inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)));
@@ -1360,6 +1437,8 @@ unsafe fn paint(hwnd: HWND) {
                 shape(mem, inset(e, -p(2)), t.accent, rd(8) * 2);
                 shape(mem, e, t.bg, rd(6) * 2);
                 let ask = match pr {
+                    Prompt::HotName => t!("Имя сети точки доступа (до 32 байт)", "Hotspot network name (up to 32 bytes)", ja: "ホットスポットのネットワーク名 (32 バイトまで)", pt: "Nome da rede do hotspot (até 32 bytes)", zh: "热点网络名称（最多 32 字节）").into(),
+                    Prompt::HotPass => t!("Новый пароль точки доступа (8–63 символа, латиница)", "New hotspot password (8–63 ASCII characters)", ja: "ホットスポットの新しいパスワード (ASCII 8 ～ 63 文字)", pt: "Nova senha do hotspot (8–63 caracteres ASCII)", zh: "新的热点密码（8–63 个 ASCII 字符）").into(),
                     Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称").into(),
                     Prompt::Proxy(false) => t!("Прокси: адрес:порт (пусто: убрать)", "Proxy: host:port (empty: remove)", ja: "プロキシ: ホスト:ポート (空欄で削除)", pt: "Proxy: host:porta (vazio: remover)", zh: "代理：主机:端口（留空：移除）").into(),
                     Prompt::Proxy(true) => t!("Адрес скрипта PAC (пусто: убрать)", "PAC script address (empty: remove)", ja: "PAC スクリプトのアドレス (空欄で削除)", pt: "Endereço do script PAC (vazio: remover)", zh: "PAC 脚本地址（留空：移除）").into(),
@@ -1424,6 +1503,7 @@ unsafe fn paint(hwnd: HWND) {
 }
 
 enum Act {
+    Menu(String, bool),
     Page(usize),
     Flip(&'static str, &'static str, u32),
     Do(Op),
@@ -1467,6 +1547,7 @@ fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
                 Some(Act::Flip(key, name, if on { 1 - on_when } else { *on_when }))
             }
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
+            Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
             Row::Info(..) | Row::Header(_) => None,
@@ -1510,6 +1591,13 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
                 bt::set_airplane(!on, ping);
             }
         }
+        Op::Hot => {
+            if let Some(on) = hotspot::state().on {
+                hotspot::set(!on, ping);
+            }
+        }
+        Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
+        Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
         Op::Pac => unsafe { open_prompt(_hwnd, Prompt::Proxy(true)) },
         Op::WxpGroup => winrust_common::style::set_wxp_group(!winrust_common::style::wxp_group()),
@@ -1569,7 +1657,10 @@ unsafe fn goto(hwnd: HWND, i: usize) {
             }
         });
         match i {
-            NET_PAGE => wifi::scan(),
+            NET_PAGE => {
+                wifi::scan();
+                hotspot::refresh(ping);
+            }
             BT_PAGE => bt::refresh(ping),
             2 => {
                 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
@@ -1643,8 +1734,17 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         bt::scan(ping);
                         ping();
                     }
+                    Cmd::BtFiles(arg) => {
+                        if std::process::Command::new("fsquirt.exe").arg(arg).spawn().is_err() {
+                            say(t!("Мастер передачи файлов Bluetooth (fsquirt.exe) не найден", "The Bluetooth file transfer wizard (fsquirt.exe) was not found", ja: "Bluetooth ファイル転送ウィザード (fsquirt.exe) が見つかりません", pt: "O assistente de transferência de arquivos Bluetooth (fsquirt.exe) não foi encontrado", zh: "找不到蓝牙文件传输向导（fsquirt.exe）").into());
+                        }
+                    }
                     Cmd::Check => {
                         wu::check(ping);
+                        ping();
+                    }
+                    Cmd::AppsSort => {
+                        BY_DATE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
                         ping();
                     }
                     Cmd::Install => {
@@ -1720,11 +1820,13 @@ unsafe fn close_prompt(hwnd: HWND) {
 unsafe fn open_prompt(hwnd: HWND, pr: Prompt) {
     unsafe {
         close_prompt(hwnd);
-        let key = matches!(pr, Prompt::Key(..) | Prompt::EapPass(..));
+        let key = matches!(pr, Prompt::Key(..) | Prompt::EapPass(..) | Prompt::HotPass);
         let limit = match pr {
             Prompt::Ssid => 32,
             Prompt::Proxy(_) => 300,
             Prompt::EapUser(_) => 64,
+            Prompt::HotName => 32,
+            Prompt::HotPass => 63,
             _ => 128,
         };
         let mut rc: RECT = std::mem::zeroed();
@@ -1807,6 +1909,21 @@ unsafe fn submit_prompt(hwnd: HWND) {
                 } else {
                     APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::Proxy(pac)), Some(t!("Неверный адрес", "Not a valid address", ja: "無効なアドレスです", pt: "Endereço inválido", zh: "地址无效").into())));
                 }
+            }
+            Some(Prompt::HotName) if !hotspot::valid_ssid(&s) => {
+                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::HotName), Some(t!("Имя сети: от 1 до 32 байт", "Network name: 1 to 32 bytes", ja: "ネットワーク名: 1 ～ 32 バイト", pt: "Nome da rede: de 1 a 32 bytes", zh: "网络名称：1 到 32 字节").into())));
+            }
+            Some(Prompt::HotPass) if !hotspot::valid_pass(&s) => {
+                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::HotPass), Some(t!("Пароль: от 8 до 63 символов латиницей", "Password: 8 to 63 ASCII characters", ja: "パスワード: ASCII 8 ～ 63 文字", pt: "Senha: de 8 a 63 caracteres ASCII", zh: "密码：8 到 63 个 ASCII 字符").into())));
+                SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+            }
+            Some(Prompt::HotName) => {
+                close_prompt(hwnd);
+                hotspot::configure(Some(s.trim().to_string()), None, ping);
+            }
+            Some(Prompt::HotPass) => {
+                close_prompt(hwnd);
+                hotspot::configure(None, Some(s.clone()), ping);
             }
             Some(Prompt::EapUser(n)) if s.trim().is_empty() => APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapUser(n)), Some(t!("Введите имя пользователя", "Enter the user name", ja: "ユーザー名を入力してください", pt: "Digite o nome de usuário", zh: "输入用户名").into()))),
             Some(Prompt::EapUser(n)) => open_prompt(hwnd, Prompt::EapPass(n, s.trim().to_string())),
@@ -2199,6 +2316,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                         }
                     }
+                    Some(Act::Menu(clsid, on)) => {
+                        menu::set(&clsid, on);
+                        refresh_page(hwnd);
+                    }
                     Some(Act::Wifi(n)) => wifi_click(hwnd, n),
                     Some(Act::Adapter(name)) => {
                         EXPANDED.with_borrow_mut(|e| *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) });
@@ -2273,6 +2394,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }
+    // the bar's quick settings tile switches the same filter as the Display page
+    if let [_, cmd, k] = &std::env::args().collect::<Vec<_>>()[..] && cmd == "--nightset" {
+        return ext::set_night(k.parse().unwrap_or(0));
+    }
     audio::init();
     unsafe {
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
@@ -2287,7 +2412,7 @@ fn main() {
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
         refresh_fonts();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
-        let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
+        let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 940 * dpi / 96, 620 * dpi / 96, null_mut(), null_mut(), inst, null());
         frame(hwnd);
@@ -2360,7 +2485,7 @@ mod tests {
         assert_eq!(os_name("Windows 10 Pro", 26100), "Windows 11 Pro");
         assert_eq!(os_name("Windows 10 Pro", 19045), "Windows 10 Pro");
         assert_eq!(gb(16 << 30), "16.0 GB");
-        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (8, 0, 0, 0));
+        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (9, 0, 0, 0));
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));

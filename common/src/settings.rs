@@ -30,7 +30,7 @@ fn shell_pid() -> Option<u32> {
     (!h.is_null()).then(|| pid_of(h))
 }
 
-fn explorer_shell() -> bool {
+pub fn explorer_shell() -> bool {
     shell_pid().is_some_and(|p| proc::list().iter().any(|(i, n)| *i == p && n.eq_ignore_ascii_case("explorer.exe")))
 }
 
@@ -147,7 +147,7 @@ fn wait(n: u32, mut done: impl FnMut() -> bool) {
 /// Marks this session's autostart as done, the way Explorer did itself on older builds: an Explorer started as the shell
 /// runs the Run keys and the Startup folder again otherwise (a second Chrome window each time Settings opened). The keys
 /// are volatile: they go with the session.
-fn mark_autostart_done() {
+pub fn mark_autostart_done() {
     use windows_sys::Win32::System::{Registry::*, RemoteDesktop::ProcessIdToSessionId};
     let mut sid = 0u32;
     unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
@@ -158,6 +158,20 @@ fn mark_autostart_done() {
             unsafe { RegCloseKey(h) };
         }
     }
+}
+
+/// After WinRust's shell parts are gone: makes sure Explorer is the shell with its taskbar. An explorer.exe started while
+/// our desktop (a Progman window) was up stays a plain folder host, and the user was left with no taskbar (#324).
+pub fn ensure_explorer_shell() {
+    let up = || explorer_shell() && explorer_tray();
+    wait(30, up);
+    if up() {
+        return;
+    }
+    proc::kill_shell_explorers();
+    mark_autostart_done();
+    let _ = proc::start_shell_explorer();
+    wait(200, up);
 }
 
 fn has_desktop(p: u32) -> bool {
@@ -199,7 +213,8 @@ fn run(uri: &str) {
         started = true;
     }
     // through explorer.exe: the page opens with the user's normal token even when this process is elevated
-    for _ in 0..2 {
+    // Explorer that never became the shell would take the address for a folder and show a file window (#328)
+    for _ in 0..if explorer_shell() { 2 } else { 0 } {
         let _ = Command::new(r"C:\Windows\explorer.exe").arg(uri).status();
         wait(80, || !proc::pids(SETTINGS).is_empty());
         sleep(Duration::from_secs(1));
@@ -250,7 +265,7 @@ fn own_page(uri: &str) -> Option<&'static str> {
         "ms-settings:sound" => Some("sound"),
         "ms-settings:personalization" | "ms-settings:colors" | "ms-settings:personalization-colors" | "ms-settings:themes" => Some("personalization"),
         "ms-settings:powersleep" | "ms-settings:storagesense" | "ms-settings:batterysaver" => Some("power"),
-        "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-vpn" | "ms-settings:network-proxy" => Some("network"),
+        "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-vpn" | "ms-settings:network-proxy" | "ms-settings:network-mobilehotspot" => Some("network"),
         "ms-settings:bluetooth" | "ms-settings:network-airplanemode" => Some("bluetooth"),
         "ms-settings:appsfeatures" => Some("apps"),
         "ms-settings:windowsupdate" => Some("update"),
@@ -301,6 +316,7 @@ mod tests {
         assert_eq!(own_page("ms-settings:personalization-background"), None);
         assert_eq!(own_page("ms-settings:network-wifi"), Some("network"));
         assert_eq!(own_page("ms-settings:bluetooth"), Some("bluetooth"));
+        assert_eq!(own_page("ms-settings:network-mobilehotspot"), Some("network"));
         assert_eq!(own_page("ms-settings:windowsupdate"), Some("update"));
         assert_eq!(own_page("ms-settings:easeofaccess"), None);
         assert_eq!(own_page("ms-settings:sound; calc"), None);

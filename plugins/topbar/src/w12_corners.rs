@@ -20,7 +20,7 @@ use windows_sys::Win32::{
 };
 
 /// Posted to the bar when a window maximizes/restores while W12 is active.
-pub(crate) const CORNER_SYNC: u32 = WM_APP + 20;
+pub(crate) const CORNER_SYNC: u32 = WM_APP + 22;
 
 /// Logical corner radius (px) for maximized and fullscreen windows in W12.
 const RAD: i32 = 10;

@@ -357,6 +357,8 @@ pub struct App {
     pub name: String,
     pub version: String,
     pub uninstall: String,
+    pub date: String, // "YYYYMMDD", empty when the program did not say
+    pub kb: u32,
 }
 
 /// The programs of the classic list (HKLM 64/32-bit and HKCU), by name; components and updates are left out.
@@ -373,7 +375,7 @@ pub fn programs() -> Vec<App> {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
-                out.push(App { version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd });
+                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd });
             }
         }
     }

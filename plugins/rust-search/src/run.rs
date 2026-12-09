@@ -21,6 +21,16 @@ pub fn split_cmd(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) 
     (file.to_string(), args.trim().to_string())
 }
 
+/// A bare Control Panel applet ("mmsys.cpl") goes to control.exe, which finds it in System32 and hosts it the way the
+/// Windows Run box does; opened directly by name the shell does not find it (#263). Anything else is left alone.
+pub fn control_applet(file: String, args: String) -> (String, String) {
+    if file.len() > 4 && file.to_ascii_lowercase().ends_with(".cpl") && !file.contains(['\\', '/', ':']) {
+        let args = if args.is_empty() { file } else { format!("{file} {args}") };
+        return ("control.exe".into(), args);
+    }
+    (file, args)
+}
+
 /// Expands %VARIABLES% (unknown ones stay as typed).
 pub fn expand(s: &str) -> String {
     let mut out = String::new();
@@ -251,6 +261,17 @@ pub fn suggest(text: &str, history: &[String], programs: &[String]) -> Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applets_go_to_control() {
+        let c = |f: &str, a: &str| control_applet(f.into(), a.into());
+        assert_eq!(c("mmsys.cpl", ""), ("control.exe".into(), "mmsys.cpl".into()));
+        assert_eq!(c("Firewall.CPL", ""), ("control.exe".into(), "Firewall.CPL".into()));
+        assert_eq!(c("main.cpl", ",2"), ("control.exe".into(), "main.cpl ,2".into()));
+        assert_eq!(c(r"C:\x\a.cpl", ""), (r"C:\x\a.cpl".into(), "".into())); // a full path opens as it is
+        assert_eq!(c("notepad", "a.cpl"), ("notepad".into(), "a.cpl".into()));
+        assert_eq!(c(".cpl", ""), (".cpl".into(), "".into()));
+    }
 
     #[test]
     fn splits_like_the_run_box() {

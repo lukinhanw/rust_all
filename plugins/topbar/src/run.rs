@@ -1,6 +1,14 @@
 //! topbar: run (split out of main.rs; shares its items through `super::*`).
 use super::*;
 
+static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
+
+/// The Win keys Windows still holds down although their release already went by.
+fn stuck_win(seen: u8, system: u8) -> u8 {
+    system & !seen
+}
+
 /// The Windows "Run" box. `rundll32 shell32.dll,#61` cannot do it: ordinal 61 is RunFileDlg(hwnd, icon, dir, title,
 /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
 pub(crate) fn run_dialog() {
@@ -51,10 +59,34 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 return 1;
             }
         }
+        let win_bit = match k.vkCode as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => 0 };
+        if win_bit != 0 {
+            if down0 { WIN_DOWN.fetch_or(win_bit, Relaxed) } else { WIN_DOWN.fetch_and(!win_bit, Relaxed) };
+        } else if down0 && k.flags & LLKHF_INJECTED == 0 {
+            // a lost release leaves Win held: typing G then opened the Game Bar (#308)
+            let sys = (GetAsyncKeyState(VK_LWIN as i32) < 0) as u8 | ((GetAsyncKeyState(VK_RWIN as i32) < 0) as u8) << 1;
+            let stuck = stuck_win(WIN_DOWN.load(Relaxed), sys);
+            for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
+                if stuck & bit != 0 {
+                    win_release(vk);
+                }
+            }
+        }
         if k.flags & LLKHF_INJECTED == 0 {
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+            // Ctrl+Alt+T runs the same tiling action as the bar settings window, once per key press.
+            if k.vkCode == b'T' as u32 {
+                if !down0 {
+                    if TILE_KEY_DOWN.swap(false, Relaxed) { return 1; }
+                } else if held(VK_CONTROL) && held(VK_MENU) && !held(VK_SHIFT) && !held(VK_LWIN) && !held(VK_RWIN) {
+                    if !TILE_KEY_DOWN.swap(true, Relaxed) {
+                        PostMessageW(BAR.load(Relaxed) as HWND, TILE_WINDOWS, 0, 0);
+                    }
+                    return 1;
+                }
+            }
             let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
             let win_shift_s = k.vkCode == b'S' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
             if snip_key || win_shift_s {
@@ -130,6 +162,22 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            // Win+S: our search card when it runs (rust-search switches Windows' own search off, so Win+S opened nothing)
+            if k.vkCode == b'S' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+                let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+                if !h.is_null() {
+                    if down0 {
+                        WIN_ALONE.store(false, Relaxed);
+                        keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(h, &mut pid);
+                        AllowSetForegroundWindow(pid);
+                        PostMessageW(h, WM_HOTKEY, 1, 0); // id 1: search mode, like its Alt+Space
+                    }
+                    return 1;
+                }
+            }
             // Win+X: our power-user menu (the one Start's right click opens); Explorer's needs its own taskbar, which is hidden
             if k.vkCode == b'X' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 if down0 {
@@ -190,10 +238,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
                     // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
                     // clears WIN_ALONE before the release.
-                    keys(&[0xE8]);
-                    key_up(k.vkCode as u16);
+                    let sent = win_release(k.vkCode as u16);
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
-                    return 1;
+                    if sent {
+                        return 1; // not sent (UIPI, secure desktop): the real release must get through
+                    }
                 }
             } else if down {
                 WIN_ALONE.store(false, Relaxed); // Win+something else: a shortcut, not a Start press
@@ -201,6 +250,19 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
         }
     }
     CallNextHookEx(null_mut(), n, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stuck_win;
+
+    #[test]
+    fn only_a_released_win_key_is_stuck() {
+        assert_eq!(stuck_win(0, 1), 1);
+        assert_eq!(stuck_win(1, 1), 0); // really held
+        assert_eq!(stuck_win(2, 3), 1);
+        assert_eq!(stuck_win(1, 0), 0); // Windows cannot say (an elevated app in front)
+    }
 }
 
 // ---------- drawing ----------

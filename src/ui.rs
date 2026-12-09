@@ -118,7 +118,7 @@ pub(crate) const N_EXTRA: usize = {
     }
     n
 };
-pub(crate) const ROW_H: f32 = 34.0;
+pub(crate) const ROW_H: f32 = 31.0;
 const LIST_TOP: f32 = 180.0; // the custom page's first row
 const EXTRA_SEC_Y: f32 = LIST_TOP + N_READY as f32 * ROW_H + 12.0;
 const EXTRA_TOP: f32 = EXTRA_SEC_Y + 26.0;
@@ -139,6 +139,7 @@ pub(crate) const ID_UPDATE: usize = 9; // "update available" link at the bottom 
 const ID_BACK: usize = 10;
 const ID_EXPRESS: usize = 11; // the two choice cards of the first page
 const ID_CUSTOM: usize = 12;
+const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
 
@@ -209,6 +210,11 @@ fn back_box() -> Box4 {
 /// "Remove WinRust": plain red text at the bottom left of the first page.
 pub(crate) fn rollback_box(_w: f32) -> Box4 {
     [X0 - 4.0, BTN_Y, X0 + 170.0, BTN_Y + BTN_H]
+}
+
+/// "Try for 15 minutes": where "Remove WinRust" is once something is installed, a bit wider.
+fn try_box() -> Box4 {
+    [X0 - 4.0, BTN_Y, X0 + 330.0, BTN_Y + BTN_H]
 }
 
 /// The choice cards of the first page: 0 express, 1 custom.
@@ -341,7 +347,7 @@ fn tile_color(name: &str) -> u32 {
         "rust-search" => rgb(10, 132, 255),
         "rtaskmgr-win32" => rgb(48, 209, 88),
         "topbar" => rgb(94, 92, 230),
-        "rust-explorer" => rgb(255, 159, 10),
+        "rust-explorer" | "rust-explorer-app" => rgb(255, 159, 10),
         "wiztree" => rgb(191, 90, 242),
         "photoview" => rgb(255, 55, 95),
         "debloat" => rgb(100, 210, 255),
@@ -457,7 +463,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             let admin = winrust_common::proc::elevated();
             let checks = [
                 (admin, if admin { t!("Права администратора есть", "Running as administrator", ja: "管理者として実行中", pt: "Executando como administrador", zh: "正以管理员身份运行") } else { t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem direitos de administrador: execute como administrador", zh: "没有管理员权限：请以管理员身份运行") }),
-                (true, t!("Перед изменениями создаётся точка восстановления", "A restore point is created before any change", ja: "変更の前に復元ポイントを作成します", pt: "Um ponto de restauração é criado antes de qualquer alteração", zh: "任何更改之前都会创建还原点")),
+                (true, t!("Точка восстановления создаётся, если включена защита системы", "A restore point is made if System Protection is on", ja: "システムの保護が有効なら復元ポイントを作成します", pt: "Um ponto de restauração é criado se a Proteção do Sistema estiver ativa", zh: "如果已开启系统保护，将创建还原点")),
             ];
             for (k, (ok, text)) in checks.iter().enumerate() {
                 let y = 156.0 + k as f32 * 22.0;
@@ -487,6 +493,9 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.text(text, [b[0] + 46.0, b[1] + 40.0, b[2] - 16.0, b[3] - 8.0], 12.5, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
             }
             note(&ui, "");
+            if n_inst == 0 {
+                ui.text(t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos sem instalar", zh: "免安装试用 15 分钟"), try_box(), 13.0, 600, if hot(ID_TRY) { TEXT } else { ACCENT }, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            }
             if n_inst > 0 {
                 let rb = rollback_box(w);
                 ui.text(t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust"), rb, 13.0, 400, if hot(ID_ROLLBACK) { lerp(BAD, TEXT, 0.3) } else { BAD }, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
@@ -750,6 +759,9 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
             if n_inst && inside(rollback_box(w)) {
                 return Some(ID_ROLLBACK);
             }
+            if !n_inst && inside(try_box()) {
+                return Some(ID_TRY);
+            }
             inside(primary_box()).then_some(ID_MAIN)
         }
         1 => {
@@ -819,7 +831,8 @@ pub(crate) fn apply(h: isize) -> Result<String, String> {
     let steps: Vec<(usize, bool)> = if update {
         ready().filter(|&i| INSTALLED[i].load(Relaxed)).map(|i| (i, true)).collect()
     } else {
-        rm.iter().map(|&i| (i, false)).chain(add.iter().map(|&i| (i, true))).collect()
+        // removals in reverse install order: rust-explorer before topbar, else rs-shell restarts the bar or starts an Explorer that never becomes the shell (#324)
+        rm.iter().rev().map(|&i| (i, false)).chain(add.iter().map(|&i| (i, true))).collect()
     };
     *STEPS.lock().unwrap() = steps.clone();
     let (mut added, mut removed, mut failed, mut warned) = (Vec::new(), Vec::new(), Vec::new(), false);
@@ -938,6 +951,14 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             let h = hwnd as isize;
             start(hwnd, STARTING, move || apply(h));
         }
+        (0, ID_TRY) => {
+            // its own process: the trial outlives this window and always puts the taskbar back
+            match env::current_exe().and_then(|e| Command::new(e).arg("try").spawn()) {
+                Ok(_) => { ShowWindow(hwnd, SW_MINIMIZE); }
+                Err(e) => *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}"), false),
+            }
+            repaint();
+        }
         (0, ID_ROLLBACK) => ask(hwnd, Dialog {
             title: t!("Удалить WinRust?", "Remove WinRust?", ja: "WinRust を削除しますか?", pt: "Remover a WinRust?", zh: "移除 WinRust？").into(),
             text: t!("Все компоненты будут удалены. Вернутся поиск Windows, стандартный диспетчер задач, панель задач и обычный Проводник.", "All components will be removed. Windows Search, the stock Task Manager, the taskbar and regular Explorer come back.", ja: "すべてのコンポーネントが削除されます。Windows 検索、標準のタスク マネージャー、タスクバー、通常のエクスプローラーが元に戻ります。", pt: "Todos os componentes serão removidos. A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer comum voltam.", zh: "所有组件都将被移除。Windows 搜索、系统自带的任务管理器、任务栏和常规资源管理器都会恢复。").into(),
@@ -994,7 +1015,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                 text.push_str(&format!("\n\n{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
             }
             if !add.is_empty() {
-                text.push_str(t!("\n\nПеред установкой создаётся точка восстановления.", "\n\nA restore point is created before installing.", ja: "\n\nインストールの前に復元ポイントを作成します。", pt: "\n\nUm ponto de restauração é criado antes de instalar.", zh: "\n\n安装前会创建还原点。"));
+                text.push_str(t!("\n\nТочка восстановления создаётся, если включена защита системы.", "\n\nA restore point is made if System Protection is on.", ja: "\n\nシステムの保護が有効なら復元ポイントを作成します。", pt: "\n\nUm ponto de restauração é criado se a Proteção do Sistema estiver ativa.", zh: "\n\n如果已开启系统保护，安装前会创建还原点。"));
             }
             let purge = add.iter().any(|&i| PLUGINS[i].name == "purge");
             let (title, ok, danger) = if purge {
@@ -1028,7 +1049,7 @@ thread_local! { static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }
 thread_local! { static LANG_ANIM: Cell<Option<(std::time::Instant, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
 const LANG_ANIM_MS: f32 = 160.0;
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
-const LANGS: [i18n::Lang; 5] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh];
+const LANGS: [i18n::Lang; 6] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs];
 
 unsafe fn lang_scale() -> f32 {
     let dc = GetDC(null_mut());
@@ -1188,17 +1209,17 @@ pub(crate) unsafe fn open_lang_list(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0); // the caret points up while the list is open
 }
 
-/// The status line after a language switch: the other programs pick lang.txt up when they start. `written` is false
+/// The status line after a language switch: the other programs follow lang.txt at once. `written` is false
 /// when lang.txt could not be written (the installer runs without administrator rights), which is said instead.
 pub(crate) fn lang_changed(hwnd: HWND, written: bool) {
     let (text, ok) = if written {
         (
             t!(
-                "Язык изменён. Перезапустите программы WinRust (или выйдите из системы), чтобы он применился везде.",
-                "Language changed. Restart the WinRust programs (or sign out) to apply it everywhere.",
-                ja: "言語を変更しました。すべてに反映するには WinRust の各プログラムを再起動 (またはサインアウト) してください。",
-                pt: "Idioma alterado. Reinicie os programas da WinRust (ou saia da sessão) para aplicá-lo em todos.",
-                zh: "语言已切换。请重启 WinRust 程序（或注销后重新登录），让所有程序都生效。"
+                "Язык изменён во всех программах WinRust.",
+                "Language changed in every WinRust program.",
+                ja: "すべての WinRust プログラムの言語を変更しました。",
+                pt: "Idioma alterado em todos os programas da WinRust.",
+                zh: "所有 WinRust 程序的语言都已切换。"
             ),
             true,
         )

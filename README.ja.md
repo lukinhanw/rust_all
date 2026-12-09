@@ -1,13 +1,36 @@
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
-# WinRust
+<h1 align="center">WinRust</h1>
 
 **Rust で書かれた Windows シェル: 標準のものより高速で軽量です。** Windows の一部を置き換える小さなネイティブ プログラム群 (.NET も Electron も不要): タスクバー、エクスプローラー、ファイル検索、タスク マネージャー、さらにディスク クリーナー、ディスク マップ、フォト ビューアー。インストーラー 1 つで導入でき、ボタン 1 つですべて元に戻せます。
 
 [English](README.md) | [Русский](README.ru.md) | 日本語 | [Português (Brasil)](README.pt-BR.md) | [简体中文](README.zh.md)
 
+<p align="center">
+  <a href="https://github.com/Lemxy/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Lemxy/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
+  <a href="https://github.com/Lemxy/WinRust/releases"><img src="https://img.shields.io/github/downloads/Lemxy/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+  <a href="https://github.com/Lemxy/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lemxy/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
+  <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?style=flat-square" alt="Windows 10 | 11 x64">
+  <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/no-.NET%20%C2%B7%20Electron-6E5494?style=flat-square" alt="No .NET, no Electron">
+  <img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555?style=flat-square" alt="License">
+  <a href="https://github.com/Lemxy/WinRust/stargazers"><img src="https://img.shields.io/github/stars/Lemxy/WinRust?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Lemxy/WinRust/releases/latest"><b>⬇ WinRust.exe をダウンロード</b></a> ·
+  <a href="#インストール">インストール</a> ·
+  <a href="#インストールされるもの">内容</a> ·
+  <a href="#コミュニティ">コミュニティ</a> ·
+  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
+</p>
+
 <p align="center"><img src="assets/th.jpg" alt="WinRust" width="480"></p>
 
+> [!WARNING]
 > **最初にお読みください。** WinRust は Windows 検索を無効にし、タスクバーを隠し、シェルとしてのエクスプローラーを無効にすることもできます。exe にはコード署名がないため、SmartScreen が警告を表示します。インストール前に復元ポイントが作成されますが、まず予備のマシンか VM で試してください。
 
 ## インストール
@@ -15,6 +38,8 @@
 1. [最新リリース](https://github.com/Lemxy/WinRust/releases/latest)から `WinRust.exe` をダウンロードします (Windows 10/11、x64)。
 2. 管理者として実行します。
 3. 必要なコンポーネントにチェックを入れ、インストール ボタンを押します。新規インストールでは `rust-explorer` のチェックは外れています。チェックすると Windows のエクスプローラー シェルを置き換えます (または topbar の行にある歯車の **Shell: rust-explorer** スイッチを使います)。正しい順序でインストールされ、失敗またはスキップされたものがあっても他は止まらず、ウィンドウに問題点が一覧表示されます。
+
+**まず試す:** 何もインストールしていなければ、最初のページに **インストールせずに 15 分間試す** があります。バー、スタート、クイック設定が一時フォルダーから動き、その後閉じて Windows のタスクバーが戻ります。何もインストールされません。
 
 Windows 検索は任意です。Windows 検索サービスのない軽量化された Windows (たとえば不要なものを削った LTSC イメージ) では、その手順は失敗にならず警告付きでスキップされます。
 
@@ -24,7 +49,7 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 
 **手動更新:** リリース ページから新しい `WinRust.exe` をダウンロードし、管理者として実行して、更新またはインストールするコンポーネントを選びます。既存の `rust-explorer` は、更新時には既定で選択されたままになります。設定と、保存された Windows の元の値は保持されます。
 
-インストーラーは英語で表示されます。右上の言語ドロップダウン (English、Русский、日本語、Português (Brasil)、简体中文)、バーの歯車 (**バーの設定 → 言語**)、rust-settings の **個人用設定** ページ (**表示言語**) のどれからでも切り替えられます。選択は `%ProgramData%\WinRust\lang.txt` (`en`、`ru`、`ja`、`pt`、`zh`) に保存され、切り替えたプログラムはすぐ描き直され、ほかのプログラムは起動時に読み込みます。変更後は再起動 (またはサインアウト) してください。
+インストーラーは英語で表示されます。右上の言語ドロップダウン (English、Русский、日本語、Português (Brasil)、简体中文、Čeština (チェコ語訳のない文は英語))、バーの歯車 (**バーの設定 → 言語**)、rust-settings の **個人用設定** ページ (**表示言語**) のどれからでも切り替えられます。選択は `%ProgramData%\WinRust\lang.txt` (`en`、`ru`、`ja`、`pt`、`zh`、`cs`) に保存され、実行中のすべての WinRust プログラムが 1 秒以内に切り替わり、再起動は不要です (メニューや列見出しなど、開いたときに作られるテキストは、次に開いたときに新しい言語になります)。
 
 ## 削除
 
@@ -39,16 +64,16 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 
 | プラグイン | 得られるもの | Windows で変更されるもの |
 |---|---|---|
-| **rust-search** | すべての NTFS ドライブを対象にしたファイル検索 (Alt+Space)。topbar があれば Win+R で実行モードが開きます: 履歴、フォルダー補完 (Tab)、Ctrl+Shift+Enter で管理者として実行 | Windows 検索サービスを無効にし、SearchHost.exe をブロックし、タスクバーの検索ボックスを隠します |
-| **rtaskmgr-win32** | タスク マネージャー (Ctrl+Shift+Esc で開きます) | `taskmgr.exe` がこちらにリダイレクトされます (システム ファイルには手を加えません)。ディスク クリーナー **rs-du** も一緒にインストールされます。**速度**ページには、オプトインで元に戻せるスイッチがあります: ゲーム / 作業プロファイル (バックグラウンド サービスを停止し、ランチャーや同期アプリを終了し、再び起動)、メモリのスタンバイ キャッシュの消去 (今すぐ、または topbar の実行中に自動で)、Windows のスタート メニュー、ウィジェット、スマートフォン連携のプロセスのブロック、サードパーティの更新ツールの代わりに週 1 回の `winget upgrade`、ビルド キャッシュとゲーム ライブラリの Defender 除外、高速 NTFS (最終アクセス日時と 8.3 名なし)、広告をブロックする hosts ファイル。**スタートアップ**には、ログオン/起動タスクとサードパーティの自動開始サービスも一覧表示され、それぞれが直近の起動をどれだけ遅くしたか (Windows 自身の起動ログ) が分かります。**遅い原因**には、ドライバーの時間 (DPC/割り込み)、ハングしたウィンドウ、遅いディスク、起動時間が表示されます。アンインストールするとすべて元に戻ります |
-| **topbar** | Windows 11 風の下部バー: ウィンドウ、時計、音量、メニュー | 標準のタスクバーを隠します。**reshell** (ホットキー: Win+Ctrl+1/2/3 と Win+\` でデスクトップを切り替え (Win+1..9 はバーのアプリ ボタンを開く)、Win+D でデスクトップを表示、Win+I で設定、Win+E でファイル マネージャーを開く。バーが落ちた場合はタスクバーを復活させます)、**rs-du**、PowerShell プロファイル内のブロック (`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat。存在しなければ何もしません) も一緒にインストールされます。歯車メニューには短いページがあります: テーマ、色と透明度 (バーと WinRust ウィンドウの任意の色、バーの不透明度)、テンプレート (自分の外観を保存して切り替え)、バー (下/左/右の端、サイズ、自動的に隠す、Windows 10 のように左端にボタンを配置)、すべて初期設定に戻す |
-| **rust-explorer** | タブ付きのファイル マネージャーとデスクトップ | フォルダーとドライブはこちらで開き、**エクスプローラーはシェルではなくなります** (topbar が失敗した場合は自動的に戻ります)。新規インストールでは、値をバックアップできる場合に、InventorySvc、lfsvc、DoSvc のスタートアップ設定と svchost のグループ化しきい値を調整します。独自のコピー機能 (SSD では複数ファイルを同時に、大きなファイルはバッファなし、進行状況はステータス行に表示) と、右クリックの **ZIP に圧縮** (全コア) / **ここに展開** (ZIP と 7z)、独自の ZIP エンジン。`.zip` はフォルダーのように開きます (閲覧、コピー、ファイルを開く)。他のプログラムからの「フォルダーで表示」ではファイルが選択されます (ダウンロード、ドキュメント、デスクトップ、ピクチャ、ミュージック、ビデオ、ピン留めしたフォルダーなど。ウィンドウが開いていなくても動作)。マウスの戻る/進むボタンが使えます。デスクトップを右クリックするとアイコンを隠せます。topbar が必要です |
+| **rust-search** | すべての NTFS ドライブを対象にしたファイル検索 (Alt+Space)。topbar があれば Win+R で実行モードが開きます: 履歴、フォルダー補完 (Tab)、Ctrl+Shift+Enter で管理者として実行。Win+S でも検索が開きます。ファイルの上に即答の行: 電卓 (`2+2*2`、Enter でコピー)、Windows のツールと設定を名前で、`kill <名前>` でプログラムを終了、MOD のコマンド。**MOD ストア** はスタートの一番上に固定されています (または `mods` と入力): WinRust MOD 言語で書かれたコミュニティ製の MOD (ホットキー、検索コマンド、タイマー、ウィンドウ / バッテリー / クリップボードへの反応、バーのウィジェット、テキスト展開。サンドボックスで動作し、権限はインストール前に表示)。確認・署名済みのものには **✓ モデレーター確認済み** が付きます ([自分で作る](mods/README.md)) | Windows 検索サービスを無効にし、SearchHost.exe をブロックし、タスクバーの検索ボックスを隠します |
+| **rtaskmgr-win32** | タスク マネージャー (Ctrl+Shift+Esc で開きます) | `taskmgr.exe` がこちらにリダイレクトされます (システム ファイルには手を加えません)。ディスク クリーナー **rs-du** も一緒にインストールされます。**速度**ページには、オプトインで元に戻せるスイッチがあります: ゲーム / 作業プロファイル (バックグラウンド サービスを停止し、ランチャーや同期アプリを終了し、再び起動。ゲーム中は CPU コアを占有するバックグラウンドのプログラムが効率モードになります)、メモリのスタンバイ キャッシュの消去 (今すぐ、または topbar の実行中に自動で)、Windows のスタート メニュー、ウィジェット、スマートフォン連携のプロセスのブロック、サードパーティの更新ツールの代わりに週 1 回の `winget upgrade`、ビルド キャッシュとゲーム ライブラリの Defender 除外、高速 NTFS (最終アクセス日時と 8.3 名なし)、広告をブロックする hosts ファイル、バックグラウンド処理の削減 (ストア アプリをバックグラウンドで実行しない、更新のピア共有なし、スタートアップの遅延なし)、仮想化ベースのセキュリティとメモリ整合性のオフ (ゲームは速くなり、カーネル保護は弱くなります。先に確認します)。**スタートアップ**には、ログオン/起動タスクとサードパーティの自動開始サービスも一覧表示され、それぞれが直近の起動をどれだけ遅くしたか (Windows 自身の起動ログ) が分かります。**遅い原因**には、ドライバーの時間 (DPC/割り込み)、ハングしたウィンドウ、遅いディスク、起動時間が表示されます。アンインストールするとすべて元に戻ります |
+| **topbar** | Windows 11 風のバー: ウィンドウ、時計、音量、メニュー エクスプローラーなしでも通知がポップアップします。検索・タスク ビュー・歯車は非表示にでき、幅の広い検索ボックス、文字サイズ、タッチ キーボード ボタンもあります。 新しいオプション: アプリを中央に配置、各モニターのバーにそのモニターのウィンドウだけを表示、複数ウィンドウはクリックでプレビュー、PrtSc で範囲を切り取り、Alt+Tab のホバー選択とストアのバナーをオフ。通知をクリックすると全文を表示し、ネットワーク一覧に VPN ボタンがあります。 | 標準のタスクバーを隠します。**reshell** (ホットキー: Win+Ctrl+1/2/3 と Win+\` でデスクトップを切り替え (Win+1..9 はバーのアプリ ボタンを開く)、Win+D でデスクトップを表示、Win+I で設定、Win+E でファイル マネージャーを開く。バーが落ちた場合はタスクバーを復活させます)、**rs-du**、PowerShell プロファイル内のブロック (`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat。存在しなければ何もしません) も一緒にインストールされます。歯車 (またはバーの右クリック メニューの **バーの設定**) で、左にセクションが並ぶ設定ウィンドウが開きます: テーマと色 (スタイル、バーと WinRust ウィンドウの任意の色、バーの不透明度)、保存した外観 (自分の外観を保存して切り替え)、位置とサイズ (下/上/左/右の端、自動的に隠す、バー・アイコン・文字のサイズ)、バーのボタン (中央、または Windows 10 のように左端、スタートを左端の角に配置、表示するボタン)、ウィンドウと通知 (吸着、並べて表示、すべてのモニターにバー、Alt+Tab)、言語、リセット。変更はすぐに反映され、キーボード (矢印、Enter、Tab、Esc) でも操作できます。アプリのボタンはドラッグで並べ替えられます さらに: スタートはスタート メニューのフォルダーごとにアプリをまとめます (ピン留めは上、ほかのアプリも一覧に残ります)。幅の広い検索欄を有効にすると、そこに直接入力でき、結果はその上に開きます。CPU とメモリのウィジェットを内蔵。追加モニターのバーごとに表示するトレイ アイコンを選べます。ウィンドウのドラッグ中に中クリックすると次のモニターへ移動します。 |
+| **rust-explorer** | タブ付きのファイル マネージャーとデスクトップ 左ペインにごみ箱・WSL・OneDrive。「ターミナル / VS Code で開く」、すべてのフォルダーを 1 つのウィンドウで開く設定、スマートフォンとのファイルのコピーにも対応。 | フォルダーとドライブはこちらで開き、**エクスプローラーはシェルではなくなります** (topbar が失敗した場合は自動的に戻ります)。新規インストールでは、値をバックアップできる場合に、InventorySvc、DoSvc のスタートアップ設定と svchost のグループ化しきい値を調整します。独自のコピー機能 (SSD では複数ファイルを同時に、大きなファイルはバッファなし、進行状況はステータス行に表示) と、右クリックの **ZIP に圧縮** (全コア) / **ここに展開** (ZIP と 7z)、独自の ZIP エンジン。`.zip` はフォルダーのように開きます (閲覧、コピー、ファイルを開く)。他のプログラムからの「フォルダーで表示」ではファイルが選択されます (ダウンロード、ドキュメント、デスクトップ、ピクチャ、ミュージック、ビデオ、ピン留めしたフォルダーなど。ウィンドウが開いていなくても動作)。マウスの戻る/進むボタンが使えます。デスクトップを右クリックするとアイコンを隠したり、アイコンと文字のサイズを変更したり、ディスプレイ設定や個人用設定を開いたりできます。デスクトップとフォルダーのメニューからは、そのフォルダーで管理者としてコマンド プロンプトや PowerShell を開けます。スマートフォンやカメラは Portable devices に表示されます (閲覧、ファイルを開く)。topbar が必要です |
+| **rust-explorer-app** | ファイル マネージャー rust-explorer のみを、通常の Windows タスク バーと併用します (スタートの「WinRust Explorer」)。topbar は不要。カスタムの「オプション」にあります | ファイルとショートカット以外は何も変えません |
 | **wiztree** | ディスク使用量マップ (スタートの「WinRust Disk」) | ファイルとショートカット以外は何も変更しません |
 | **photoview** | 高速なフォト ビューアー | 「プログラムから開く」に追加します (既定にはなりません) |
-| **rust-settings** | Rust 製の設定: ディスプレイ (解像度、リフレッシュ レート)、サウンド (音量)、電源プランとドライブの空き容量、アプリごとの音量とデバイスの選択、夜間モード、ドラッグによるディスプレイの配置、ネットワーク アダプター、すべてのアダプターでの Wi-Fi (パスワードまたは 802.1X)、VPN とプロキシ、Bluetooth、アプリ、Windows Update、ディスク クリーンアップ、テーマ、バージョン情報 | ファイルとショートカット以外は何も変更しません。Win+I とバーのメニューは Windows の設定の代わりにこのウィンドウを開きます (ごく一部のあまり使われないページのみ、引き続きシステムの設定を開きます) |
+| **rust-settings** | Rust 製の設定: ディスプレイ (解像度、リフレッシュ レート)、サウンド (音量)、電源プランとドライブの空き容量、アプリごとの音量とデバイスの選択、夜間モード、ドラッグによるディスプレイの配置、ネットワーク アダプター、すべてのアダプターでの Wi-Fi (パスワードまたは 802.1X)、VPN とプロキシ、モバイル ホットスポット (名前、パスワード)、Bluetooth、アプリ、Windows Update、ディスク クリーンアップ、テーマ、バージョン情報 **右クリック メニュー** のページでは、プログラムがそのメニューに追加した項目をオフにできます (元に戻せます。ファイル マネージャーの再起動後に反映)。 Bluetooth のファイル転送、アダプターごとの送受信量、アプリのサイズとインストール日。 | ファイルとショートカット以外は何も変更しません。Win+I とバーのメニューは Windows の設定の代わりにこのウィンドウを開きます (ごく一部のあまり使われないページのみ、引き続きシステムの設定を開きます) |
 | **debloat** | オフにするもの: テレメトリ、診断、Copilot、Recall、スタートの広告、バックグラウンドの Edge | サービスとレジストリ ポリシー。元の値は保存され、アンインストール時に復元されます。**コマンド ラインのみ:** `install debloat --yes` |
 | **purge** | Tiny11 のように、プリインストールの不要なアプリを削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Teams、Cortana、ウィジェット、Skype など、およびテレメトリ タスク | **元に戻せません。** アプリはすべてのユーザーから、およびイメージから削除されます。Store、設定、スタート、ランタイムは残ります。まず `purge.exe` を実行してください。一覧を表示するだけです。**コマンド ラインのみ:** `install purge --yes` (OneDrive と Edge: `purge.exe --apply --onedrive --edge`) |
-| chrome-rs | ブラウザー | まだインストールできません |
 
 すべての変更は元に戻せます。アンインストールすると、以前の値が戻ります。
 
@@ -67,7 +92,7 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 | **Windows 98** (BETA) | クラシックなグレーに濃紺のアクセント、角は直角、Tahoma。色・角・フォントのみで、立体的な枠はまだありません |
 | **Windows 7** (BETA) | Aero 風のガラスのような青、白い文字 |
 
-歯車メニューでは、バーの位置 (下、左、右: 横置きのバーはアイコンのみで、パネルはその隣に開きます) と自動的に隠す設定も変更できます。
+設定ウィンドウでは、バーの位置 (下、左、右: 横置きのバーはアイコンのみで、パネルはその隣に開きます) と自動的に隠す設定も変更できます。
 
 選択内容は `%ProgramData%\WinRust\style.txt` に保存されます。
 
@@ -77,17 +102,17 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 
 | 項目 | Windows | WinRust | 差 |
 |---|---|---|---|
-| ファイル検索 (rust-search で C: 全体 vs 1 フォルダーに対する `dir /s`) | 8,340 ms | 45 ms | **99.5%** 高速 |
-| 同じく `Get-ChildItem -Recurse` との比較 | 16,200 – 28,600 ms | 45 ms | **99.7–99.8%** 高速 |
-| フォルダー ウィンドウを開く (rust-explorer、5 回の中央値) | 420 ms | 60 ms | **86%** 高速 |
-| シェルのメモリ (topbar + rust-explorer + rs-shell + reshell vs explorer.exe) | 366 MB | 46 MB | **87%** 削減 |
-| 同じく検索インデックス (53 MB) を含む | 366 MB | 99 MB | **73%** 削減 |
-| ファイル マネージャーのバイナリ サイズ (ZIP と 7z を内蔵) | 3,280 KB | 1,179 KB | **64%** 縮小 |
-| タスク マネージャーのバイナリ サイズ | 5,791 KB | 954 KB | **84%** 縮小 |
+| ファイル検索 (rust-search で C: 全体 vs 1 フォルダーに対する `dir /s`) | 8,340 ms | 45 ms | **185×** · 99.5% 高速 |
+| 同じく `Get-ChildItem -Recurse` との比較 | 16,200 – 28,600 ms | 45 ms | **360–636×** · 99.7–99.8% 高速 |
+| フォルダー ウィンドウを開く (rust-explorer、5 回の中央値) | 420 ms | 60 ms | **7×** · 86% 高速 |
+| シェルのメモリ (topbar + rust-explorer + rs-shell + reshell vs explorer.exe) | 366 MB | 46 MB | **8×** · 87% 削減 |
+| 同じく検索インデックス (53 MB) を含む | 366 MB | 99 MB | **3.7×** · 73% 削減 |
+| ファイル マネージャーのバイナリ サイズ (ZIP と 7z を内蔵) | 3,280 KB | 1,179 KB | **2.8×** · 64% 縮小 |
+| タスク マネージャーのバイナリ サイズ | 5,791 KB | 954 KB | **6×** · 84% 縮小 |
 | バーのアイドル時 CPU (最適化後の topbar、1 コアに対する %) | 0.00–0.10% (explorer) | 0.05–0.10% | Explorer と同等 |
-| 小さなファイル 5,000 個、約 160 MB のコピー (rust-explorer: IFileOperation、Explorer のエンジン vs 独自のコピー機能) | 16.3 秒 | 2.3 秒 | **86%** 高速 (7 倍) |
+| 小さなファイル 5,000 個、約 160 MB のコピー (rust-explorer: IFileOperation、Explorer のエンジン vs 独自のコピー機能) | 16.3 秒 | 2.3 秒 | **7×** · 86% 高速 |
 | 1 GB のファイル 1 個のコピー (同上) | 0.58 秒 | 0.60 秒 | 同等 |
-| 同じ 5,000 ファイルを ZIP に圧縮 (`Compress-Archive` vs rust-explorer の ZIP に圧縮) | 48.4 秒 | 0.75 秒 | **98%** 高速 (64 倍) |
+| 同じ 5,000 ファイルを ZIP に圧縮 (`Compress-Archive` vs rust-explorer の ZIP に圧縮) | 48.4 秒 | 0.75 秒 | **64×** · 98% 高速 |
 
 要約: **サイズ/速度のテストでは 64～99% の高速化または縮小。アイドル時の CPU と大きなファイル 1 個のコピーでは同等です。** 注意点: rs は用意された MFT インデックスを検索する (そのために 53 MB のメモリを使う) のに対し、`dir` と PowerShell はディスクをゼロから走査します。テスト中も explorer.exe はウィンドウを開いたまま動作していたため、メモリの削減効果はやや過大です。Windows 検索と標準のタスク マネージャーは比較していません。コピーと ZIP の測定 (`cargo test -p rust-explorer --release bench -- --ignored`) は、書き込んだばかりのデータに対する単発の実行で、どちらもメモリ キャッシュから読み込んでいます。ZIP は各ファイルを別々のコアで圧縮するため、こちらのほうがやや大きくなりました (0.9 MB 対 0.7 MB)。
 
@@ -119,6 +144,13 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 ![ファイル マネージャー](docs/screenshots/explorer.webp)
 
 ---
+
+## コミュニティ
+
+<p align="center">
+  <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-WinRust%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" height="42"></a>
+</p>
+<p align="center">質問、サポート、アイデア、あなたのセットアップ: Discord で他のユーザーや開発者と英語・ロシア語で話せます。</p>
 
 ## 開発者向け
 
@@ -164,6 +196,7 @@ plugin-launcher install <plugin>... --yes (1 つ以上の名前、または既�
 plugin-launcher update <plugin>|all        (exe の隣の payload\ から再インストール)
 plugin-launcher uninstall <plugin>
 plugin-launcher rollback --yes           (すべて削除)
+plugin-launcher try [分]                 (一時フォルダーからバーを 15 分間試用し、その後すべて元どおり)
 plugin-launcher autoupdate               (今すぐ 1 回の更新確認: WinRust-update タスクが実行するもの)
 ```
 
@@ -179,3 +212,10 @@ plugin-launcher autoupdate               (今すぐ 1 回の更新確認: WinRus
 ## ライセンス
 
 [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のいずれかを選択できます。
+
+---
+
+<p align="center">
+  <img src="assets/logo.svg" alt="" width="42"><br>
+  <sub>Rust 製 · <a href="https://discord.gg/5H4r7kBsxP">Discord</a> · <a href="https://github.com/Lemxy/WinRust/issues/new">バグを報告</a> · WinRust が役に立ったらスターをお願いします</sub>
+</p>

@@ -6,6 +6,8 @@
 //   defender   Defender exclusions for build caches and game libraries (opt-in: those folders are no longer scanned)
 //   ntfs       NTFS stops updating last-access times and creating 8.3 short names (after a reboot)
 //   dns        ad and tracker domains blocked in the hosts file
+//   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay
+//   vbs        virtualization-based security and memory integrity off (opt-in: faster games, weaker protection; after a reboot)
 // debloat --status <group>     prints on/off; exit code 0 = applied (its undo file exists)
 //
 // Only reversible things. Not touched on purpose: Windows Update, Print Spooler, Xbox/Game services, SysMain, installed apps,
@@ -14,11 +16,11 @@
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
 };
-use winrust_common::{t, tf};
+use winrust_common::{reg, t, tf};
 
 // (service, what it is for). A function, not a `const`: `t!` needs the language at run time.
 fn services() -> Vec<(&'static str, &'static str)> {
@@ -35,7 +37,7 @@ fn services() -> Vec<(&'static str, &'static str)> {
         ("whesvc", t!("Работоспособность и оптимизированные возможности Windows", "Windows Health and Optimized Experiences", ja: "Windows の正常性と最適化されたエクスペリエンス", pt: "Saúde e Experiências Otimizadas do Windows", zh: "Windows 运行状况和优化体验")),
         ("TrkWks", t!("распределённое отслеживание ссылок", "distributed link tracking", ja: "分散リンク トラッキング", pt: "rastreamento de links distribuído", zh: "分布式链接跟踪")),
         ("WSAIFabricSvc", t!("Windows AI Fabric (возможности Copilot+/Recall)", "Windows AI Fabric (Copilot+/Recall features)", ja: "Windows AI Fabric (Copilot+/Recall の機能)", pt: "Windows AI Fabric (recursos do Copilot+/Recall)", zh: "Windows AI Fabric（Copilot+/Recall 功能）")),
-        // InventorySvc, lfsvc: rust-explorer's install already disables them with its own backup; PcaSvc stays on (older games)
+        // InventorySvc: rust-explorer's install already disables them with its own backup; PcaSvc stays on (older games)
     ]
 }
 
@@ -113,6 +115,21 @@ fn ntfs_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
     ]
 }
 
+fn bg_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
+    vec![
+        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 2, t!("приложения Store не работают в фоне (уведомления закрытых приложений не приходят)", "Store apps do not run in the background (closed apps send no notifications)", ja: "ストア アプリをバックグラウンドで実行しない (閉じたアプリの通知は届きません)", pt: "apps da Store não rodam em segundo plano (apps fechados não enviam notificações)", zh: "商店应用不在后台运行（已关闭的应用不会发送通知）")),
+        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 0, t!("обновления не раздаются другим компьютерам через ваш интернет", "updates are not shared with other PCs over your connection", ja: "更新プログラムを回線経由で他の PC と共有しない", pt: "atualizações não são compartilhadas com outros PCs pela sua conexão", zh: "不通过你的网络向其他电脑分享更新")),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0, t!("автозагрузка без задержки ~10 с после входа", "startup apps without the ~10 s delay after sign-in", ja: "サインイン後のスタートアップ アプリの約 10 秒の遅延をなくす", pt: "apps de inicialização sem o atraso de ~10 s após entrar", zh: "登录后启动应用不再延迟约 10 秒")),
+    ]
+}
+
+fn vbs_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
+    vec![
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 0, t!("безопасность на основе виртуализации выключена", "virtualization-based security off", ja: "仮想化ベースのセキュリティをオフ", pt: "segurança baseada em virtualização desligada", zh: "关闭基于虚拟化的安全性")),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", 0, t!("целостность памяти (HVCI) выключена", "memory integrity (HVCI) off", ja: "メモリ整合性 (HVCI) をオフ", pt: "integridade de memória (HVCI) desligada", zh: "关闭内存完整性 (HVCI)")),
+    ]
+}
+
 const DEF_PROCS: &[&str] = &["cargo.exe", "rustc.exe"];
 
 const HOSTS_BEGIN: &str = "# >>> WinRust DNS block >>>";
@@ -156,6 +173,8 @@ enum Group {
     Defender,
     Ntfs,
     Dns,
+    Background,
+    Vbs,
 }
 
 impl Group {
@@ -165,6 +184,8 @@ impl Group {
             "defender" => Group::Defender,
             "ntfs" => Group::Ntfs,
             "dns" => Group::Dns,
+            "background" => Group::Background,
+            "vbs" => Group::Vbs,
             _ => return None,
         })
     }
@@ -175,14 +196,14 @@ impl Group {
             Group::Defender => "undo-defender.txt",
             Group::Ntfs => "undo-ntfs.txt",
             Group::Dns => "undo-dns.txt",
+            Group::Background => "undo-background.txt",
+            Group::Vbs => "undo-vbs.txt",
         }
     }
 }
 
 fn run(prog: &str, args: &[&str]) -> (bool, String) {
-    // HKCU = the signed-in user's when the installer was elevated as another administrator (WINRUST_SID)
-    let args: Vec<String> = if prog == "reg.exe" { winrust_common::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    match Command::new(prog).args(&args).output() {
+    match Command::new(prog).args(args).output() {
         Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()),
         Err(e) => (false, e.to_string()),
     }
@@ -199,17 +220,7 @@ fn psq(s: &str) -> String {
 
 /// Current start mode as `sc config` spells it. None = service missing, or boot/system driver (never touched).
 fn start_mode(svc: &str) -> Option<&'static str> {
-    let (ok, out) = run("sc.exe", &["qc", svc]);
-    let line = out.lines().find(|l| ok && l.contains("START_TYPE"))?;
-    Some(if line.contains("DISABLED") {
-        "disabled"
-    } else if line.contains("DEMAND_START") {
-        "demand"
-    } else if line.contains("AUTO_START") {
-        if line.contains("DELAYED") { "delayed-auto" } else { "auto" }
-    } else {
-        return None;
-    })
+    winrust_common::svc::start_mode(svc)
 }
 
 #[derive(Debug, PartialEq)]
@@ -219,20 +230,18 @@ enum Val {
     Other, // a value of another type: not ours to overwrite
 }
 
-/// Reads `reg query /v` output.
-fn parse_val(ok: bool, out: &str) -> Val {
-    if !ok {
-        return Val::Missing;
-    }
-    match winrust_common::reg::value(out) {
-        Some(_) => winrust_common::reg::dword(out).map_or(Val::Other, Val::Dword),
+/// The value now, read natively; HKCU = the signed-in user's (see `reg::user_path`).
+fn reg_val(key: &str, value: &str) -> Val {
+    let key = reg::user_path(key);
+    match reg::get_dword(&key, value) {
+        Some(d) => Val::Dword(d),
+        None if reg::exists(&key, Some(value)) => Val::Other,
         None => Val::Missing,
     }
 }
 
-fn reg_val(key: &str, value: &str) -> Val {
-    let (ok, out) = run("reg.exe", &["query", key, "/v", value]);
-    parse_val(ok, &out)
+fn reg_set(key: &str, value: &str, data: u32) -> bool {
+    reg::set_dword(&reg::user_path(key), value, data)
 }
 
 fn undo_path(g: Group) -> PathBuf {
@@ -293,8 +302,8 @@ fn defender_paths() -> Vec<String> {
 }
 
 fn steam_libraries() -> Vec<PathBuf> {
-    let (_, out) = run("reg.exe", &["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]);
-    let Some(("REG_SZ", root)) = winrust_common::reg::value(&out) else { return vec![] };
+    let Some(root) = reg::get_text(&reg::user_path(r"HKCU\Software\Valve\Steam"), "SteamPath") else { return vec![] };
+    let root = root.as_str();
     let vdf = fs::read_to_string(Path::new(root).join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
     let mut libs = vec![PathBuf::from(root)];
     libs.extend(parse_vdf_paths(&vdf).into_iter().map(PathBuf::from));
@@ -348,6 +357,8 @@ fn plan(g: Group) {
         Group::Base => (services(), regs()),
         Group::Updaters => (upd_services(), vec![]),
         Group::Ntfs => (vec![], ntfs_regs()),
+        Group::Background => (vec![], bg_regs()),
+        Group::Vbs => (vec![], vbs_regs()),
         _ => (vec![], vec![]),
     };
     for (svc, why) in svcs {
@@ -416,8 +427,8 @@ fn apply_services(list: &[(&str, &str)], log: &mut Log) -> Result<u32, String> {
             Some("disabled") => println!("{}", tf!("пропуск {0}: уже отключена", "skip   {0}: already disabled", ja: "スキップ {0}: すでに無効です", pt: "ignorar {0}: já está desativado", zh: "跳过   {0}：已禁用", svc)),
             Some(mode) => {
                 log.line(&format!("svc|{svc}|{mode}"))?; // log BEFORE changing
-                let ok = run("sc.exe", &["config", svc, "start=", "disabled"]).0;
-                let _ = run("sc.exe", &["stop", svc]);
+                let ok = winrust_common::svc::set_start(svc, "disabled");
+                winrust_common::svc::stop(svc);
                 failed += !ok as u32;
                 println!("{}", tf!("{0}  {1}: {2} -> disabled", "{0}  {1}: {2} -> disabled", ja: "{0}  {1}: {2} -> disabled", pt: "{0}  {1}: {2} -> disabled", zh: "{0}  {1}: {2} -> disabled", done(ok), svc, mode));
             }
@@ -442,7 +453,7 @@ fn apply_regs(list: &[(&str, &str, u32, &str)], log: &mut Log) -> Result<u32, St
             Val::Missing => "-".into(),
         };
         log.line(&format!("reg|{key}|{value}|{old}"))?;
-        let ok = run("reg.exe", &["add", key, "/v", value, "/t", "REG_DWORD", "/d", &data.to_string(), "/f"]).0;
+        let ok = reg_set(key, value, *data);
         failed += !ok as u32;
         println!("{}", tf!("{0}  {value} = {data}", "{0}  {value} = {data}", ja: "{0}  {value} = {data}", pt: "{0}  {value} = {data}", zh: "{0}  {value} = {data}", done(ok)));
     }
@@ -539,6 +550,8 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Defender => apply_defender(&mut log)?,
         Group::Ntfs => apply_regs(&ntfs_regs(), &mut log)?,
         Group::Dns => apply_dns(&mut log)?,
+        Group::Background => apply_regs(&bg_regs(), &mut log)?,
+        Group::Vbs => apply_regs(&vbs_regs(), &mut log)?,
     };
     drop(log);
     // nothing was changed (all skipped): no undo file, so the group does not show as applied
@@ -558,41 +571,155 @@ fn restored(ok: bool) -> &'static str {
     }
 }
 
-fn undo(g: Group) -> Result<(), String> {
-    let path = undo_path(g);
-    let Ok(text) = fs::read_to_string(&path) else {
-        println!("{}", t!("отменять нечего (нет файла отмены)", "nothing to undo (no undo file)", ja: "元に戻すものはありません (元に戻すファイルがありません)", pt: "nada para desfazer (sem arquivo de desfazer)", zh: "没有可撤销的内容（没有撤销文件）"));
-        return Ok(());
+enum UndoEntry<'a> {
+    Service { name: &'a str, mode: &'a str },
+    Registry { key: &'a str, value: &'a str, previous: &'a str },
+    EnableTask(&'a str),
+    DeleteTask(&'a str),
+    DefenderExclusion { kind: &'static str, value: &'a str },
+    HostsBlock,
+}
+
+fn parse_undo_line(line: &str) -> Option<UndoEntry<'_>> {
+    if line.contains('\0') {
+        return None;
+    }
+    let fields: Vec<_> = line.split('|').collect();
+    let present = |field: &str| !field.trim().is_empty();
+    Some(match fields.as_slice() {
+        ["svc", name, mode @ ("auto" | "delayed-auto" | "demand" | "disabled")] if present(name) => {
+            UndoEntry::Service { name, mode }
+        }
+        ["reg", key, value, previous] if present(key) && present(value)
+            && (*previous == "-" || previous.parse::<u32>().is_ok()) =>
+        {
+            UndoEntry::Registry { key, value, previous }
+        }
+        ["task", name] if present(name) => UndoEntry::EnableTask(name),
+        ["newtask", name] if present(name) => UndoEntry::DeleteTask(name),
+        ["mpx", "path", value] if present(value) => UndoEntry::DefenderExclusion { kind: "Path", value },
+        ["mpx", "proc", value] if present(value) => UndoEntry::DefenderExclusion { kind: "Process", value },
+        ["hosts", "block"] => UndoEntry::HostsBlock,
+        _ => return None,
+    })
+}
+
+fn delete_saved_value(key: &str, value: &str) -> bool {
+    let target = reg::user_path(key);
+    if target != key {
+        // A user's unloaded hive does not prove that the backed-up value is absent.
+        let hive = target.splitn(3, '\\').take(2).collect::<Vec<_>>().join("\\");
+        if !reg::exists(&hive, None) {
+            return false;
+        }
+    }
+    reg::delete_value(&target, value)
+}
+
+fn powershell_confirms_absence((ok, output): (bool, String)) -> bool {
+    ok && output.trim() == "absent"
+}
+
+fn task_is_missing(path: &str, powershell: impl FnOnce(&str) -> (bool, String)) -> bool {
+    let Some((folder, task)) = path.rsplit_once('\\') else { return false };
+    if task.is_empty() {
+        return false;
+    }
+    let folder = psq(if folder.is_empty() { r"\" } else { folder });
+    let task = psq(task);
+    // Ask for the exact task. Only file/path-not-found from the lookup proves absence.
+    let script = format!(
+        "$s=New-Object -ComObject Schedule.Service -ErrorAction Stop; $s.Connect(); \
+         try {{ $null=$s.GetFolder({folder}).GetTask({task}) }} catch {{ \
+             $e=$_.Exception; while ($null -ne $e) {{ \
+                 if ($e.HResult -eq -2147024894 -or $e.HResult -eq -2147024893) {{ 'absent'; return }} \
+                 $e=$e.InnerException \
+             }}; throw \
+         }}"
+    );
+    powershell_confirms_absence(powershell(&script))
+}
+
+fn restore_defender_exclusion(
+    kind: &str,
+    value: &str,
+    mut powershell: impl FnMut(&str) -> (bool, String),
+) -> bool {
+    let value = psq(value);
+    if powershell(&format!("Remove-MpPreference -ErrorAction Stop -Exclusion{kind} {value}")).0 {
+        return true;
+    }
+
+    // A prior attempt can have removed it. A hidden or unverifiable list cannot prove absence.
+    powershell_confirms_absence(powershell(&format!(
+        "$p=Get-MpPreference -ErrorAction Stop; \
+         if ($null -ne $p) {{ \
+             $visibility = $p.PSObject.Properties['HideExclusionsFromLocalAdmins']; \
+             if ($null -ne $visibility -and $null -ne $visibility.Value -and $visibility.Value -eq 0 \
+                 -and $p.Exclusion{kind} -notcontains {value}) {{ 'absent' }} \
+         }}"
+    )))
+}
+
+fn restore_entry(entry: UndoEntry<'_>) -> bool {
+    match entry {
+        UndoEntry::Service { name, mode } => winrust_common::svc::set_start(name, mode),
+        UndoEntry::Registry { key, value, previous: "-" } => delete_saved_value(key, value),
+        UndoEntry::Registry { key, value, previous } => {
+            previous.parse().is_ok_and(|data| reg_set(key, value, data))
+        }
+        UndoEntry::EnableTask(name) => {
+            run("schtasks.exe", &["/change", "/tn", name, "/enable"]).0 || task_is_missing(name, ps)
+        }
+        UndoEntry::DeleteTask(name) => {
+            run("schtasks.exe", &["/delete", "/tn", name, "/f"]).0 || task_is_missing(name, ps)
+        }
+        UndoEntry::DefenderExclusion { kind, value } => restore_defender_exclusion(kind, value, ps),
+        UndoEntry::HostsBlock => {
+            let path = hosts_path();
+            let ok = fs::read_to_string(&path).is_ok_and(|text| fs::write(&path, strip_block(&text)).is_ok());
+            let _ = run("ipconfig.exe", &["/flushdns"]);
+            ok
+        }
+    }
+}
+
+fn undo_journal(path: &Path, read: io::Result<String>, mut restore: impl FnMut(UndoEntry<'_>) -> bool) -> Result<(), String> {
+    let text = match read {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("{}", t!("отменять нечего (нет файла отмены)", "nothing to undo (no undo file)", ja: "元に戻すものはありません (元に戻すファイルがありません)", pt: "nada para desfazer (sem arquivo de desfazer)", zh: "没有可撤销的内容（没有撤销文件）"));
+            return Ok(());
+        }
+        Err(error) => return Err(tf!("Не удалось прочитать файл отмены {}: {error}", "Could not read undo file {}: {error}", ja: "元に戻すファイル {} を読み取れませんでした: {error}", pt: "Não foi possível ler o arquivo de desfazer {}: {error}", zh: "无法读取撤销文件 {}：{error}", path.display())),
     };
+    let invalid = |line| tf!("Неверная строка {line} в файле отмены {}; файл сохранён", "Invalid line {line} in undo file {}; the file was kept", ja: "元に戻すファイル {} の {line} 行目が無効です。ファイルは保持されました", pt: "Linha {line} inválida no arquivo de desfazer {}; o arquivo foi mantido", zh: "撤销文件 {} 的第 {line} 行无效，文件已保留", path.display());
+    let entries: Vec<_> = text.lines().enumerate().map(|(index, line)| {
+        parse_undo_line(line).map(|entry| (line, entry)).ok_or_else(|| invalid(index + 1))
+    }).collect::<Result<_, _>>()?;
+    // The writer terminates each record before applying its change. A torn final record can still look valid.
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err(invalid(entries.len()));
+    }
+
     let mut failed = 0;
-    // the first line per item holds the ORIGINAL value (an earlier --apply may have logged the same item again)
-    for line in text.lines().rev() {
-        let f: Vec<&str> = line.splitn(4, '|').collect();
-        let ok = match f.as_slice() {
-            ["svc", name, mode] => run("sc.exe", &["config", name, "start=", mode]).0,
-            ["reg", key, value, "-"] => run("reg.exe", &["delete", key, "/v", value, "/f"]).0 || reg_val(key, value) == Val::Missing, // never written (the change itself failed): nothing to remove
-            ["reg", key, value, old] => run("reg.exe", &["add", key, "/v", value, "/t", "REG_DWORD", "/d", old, "/f"]).0,
-            ["task", name] => run("schtasks.exe", &["/change", "/tn", name, "/enable"]).0 || task_enabled(name).is_none(), // uninstalled with its app meanwhile
-            ["newtask", name] => run("schtasks.exe", &["/delete", "/tn", name, "/f"]).0 || task_enabled(name).is_none(),
-            ["mpx", "path", p] => ps(&format!("Remove-MpPreference -ErrorAction Stop -ExclusionPath {}", psq(p))).0,
-            ["mpx", "proc", p] => ps(&format!("Remove-MpPreference -ErrorAction Stop -ExclusionProcess {}", psq(p))).0,
-            ["hosts", "block"] => {
-                let p = hosts_path();
-                let ok = fs::read_to_string(&p).is_ok_and(|t| fs::write(&p, strip_block(&t)).is_ok());
-                let _ = run("ipconfig.exe", &["/flushdns"]);
-                ok
-            }
-            _ => continue,
-        };
+    // The first entry for each item holds the original value, so play later entries back first.
+    for (line, entry) in entries.into_iter().rev() {
+        let ok = restore(entry);
         failed += !ok as u32;
         println!("{}", tf!("{0}  {1}", "{0}  {1}", ja: "{0}  {1}", pt: "{0}  {1}", zh: "{0}  {1}", restored(ok), line));
     }
     if failed > 0 {
         return Err(tf!("{failed} элемент(ов) не восстановлено; файл отмены сохранён в {}", "{failed} item(s) not restored; the undo file is kept at {}", ja: "{failed} 件を元に戻せませんでした。元に戻すファイルは {} に残っています", pt: "{failed} item(ns) não restaurado(s); o arquivo de desfazer foi mantido em {}", zh: "{failed} 项未能恢复；撤销文件保留在 {}", path.display()));
     }
-    fs::remove_file(&path).map_err(|e| e.to_string())?;
+    fs::remove_file(path).map_err(|e| e.to_string())?;
     println!("{}", t!("\nВсё восстановлено (службы снова запустятся после перезагрузки или вручную).", "\nRestored (services start again after a reboot or by hand).", ja: "\n復元しました (サービスは再起動後、または手動で再び開始されます)。", pt: "\nRestaurado (os serviços voltam a iniciar após reiniciar ou manualmente).", zh: "\n已恢复（服务会在重启后或手动启动时重新运行）。"));
     Ok(())
+}
+
+fn undo(g: Group) -> Result<(), String> {
+    let path = undo_path(g);
+    undo_journal(&path, fs::read_to_string(&path), restore_entry)
 }
 
 fn main() {
@@ -603,7 +730,7 @@ fn main() {
         Some(g) => match Group::parse(g) {
             Some(g) => g,
             None => {
-                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns)", "unknown group '{g}' (updaters, defender, ntfs, dns)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns）"));
+                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs）"));
                 std::process::exit(2);
             }
         },
@@ -632,18 +759,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_reg_query_output() {
-        let dw = "\r\nHKEY_LOCAL_MACHINE\\X\r\n    AllowTelemetry    REG_DWORD    0x1\r\n\r\n";
-        assert_eq!(parse_val(true, dw), Val::Dword(1));
-        assert_eq!(parse_val(true, "    V    REG_SZ    hello\r\n"), Val::Other);
-        assert_eq!(parse_val(false, "ERROR: The system was unable to find the specified registry key or value."), Val::Missing);
-        assert_eq!(parse_val(true, "    NtfsDisableLastAccessUpdate    REG_DWORD    0x80000002\r\n"), Val::Dword(0x8000_0002));
+    fn undo_treats_only_a_missing_journal_as_success() {
+        let path = Path::new("undo.txt");
+        let absent = Err(io::ErrorKind::NotFound.into());
+        assert!(undo_journal(path, absent, |_| panic!("unexpected restore")).is_ok());
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
+            let error = Err(kind.into());
+            assert!(undo_journal(path, error, |_| panic!("unexpected restore")).is_err());
+        }
+    }
+
+    #[test]
+    fn undo_leaves_journal_intact_until_a_retry_succeeds() {
+        let dir = env::temp_dir().join(format!(
+            "winrust-debloat-undo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("undo.txt");
+        for invalid in [
+            "svc|DiagTrack|auto\nunknown|record\nhosts|block\n",
+            "svc|DiagTrack|auto\nreg|HKLM\\Example|Value|invalid\n",
+            "svc|DiagTrack|auto\nreg|HKLM\\Example|Value|1",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(undo_journal(&path, fs::read_to_string(&path), |_| panic!("unexpected restore")).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+
+        let journal = "svc|DiagTrack|auto\r\nsvc|DiagTrack|demand\r\n";
+        fs::write(&path, journal).unwrap();
+        assert!(undo_journal(&path, fs::read_to_string(&path), |_| false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), journal);
+
+        let mut modes = Vec::new();
+        undo_journal(&path, fs::read_to_string(&path), |entry| {
+            let UndoEntry::Service { mode, .. } = entry else { panic!("unexpected entry") };
+            modes.push(mode.to_owned());
+            true
+        }).unwrap();
+        assert_eq!(modes, ["demand", "auto"]);
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn defender_undo_can_retry_after_only_one_exclusion_was_removed() {
+        let mut present = [true, true];
+        let mut restore = |index: usize, interrupted: bool| {
+            let (kind, value) = [("Path", r"C:\Build"), ("Process", "build.exe")][index];
+            restore_defender_exclusion(kind, value, |script| {
+                if script.starts_with("Remove-MpPreference") {
+                    let removed = present[index] && !interrupted;
+                    if removed {
+                        present[index] = false;
+                    }
+                    (removed, String::new())
+                } else {
+                    assert!(script.starts_with("$p=Get-MpPreference -ErrorAction Stop;"));
+                    assert!(script.contains("HideExclusionsFromLocalAdmins") && script.contains("$visibility.Value -eq 0"));
+                    assert!(script.contains(&format!(".Exclusion{kind} -notcontains {}", psq(value))));
+                    (true, if present[index] { "" } else { "absent\r\n" }.into())
+                }
+            })
+        };
+
+        assert!(restore(0, false));
+        assert!(!restore(1, true));
+        assert!(restore(0, false));
+        assert!(restore(1, false));
+        assert_eq!(present, [false, false]);
+    }
+
+    #[test]
+    fn defender_undo_does_not_accept_absence_from_a_failed_query() {
+        assert!(!restore_defender_exclusion("Path", r"C:\Build", |script| {
+            let output = if script.starts_with("Remove-MpPreference") { "" } else { "absent\r\n" };
+            (false, output.into())
+        }));
+    }
+
+    #[test]
+    fn undo_task_only_accepts_explicitly_confirmed_absence() {
+        let task = r"\Vendor\Update";
+        assert!(task_is_missing(task, |script| {
+            assert!(script.contains(r"GetFolder('\Vendor').GetTask('Update')"));
+            (true, "absent\r\n".into())
+        }));
+        assert!(!task_is_missing(task, |_| (true, String::new())));
+        assert!(!task_is_missing(task, |_| (false, "absent".into())));
+    }
+
+    #[test]
+    fn reads_values_and_start_modes_natively() {
+        let nt = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        assert!(matches!(reg_val(nt, "CurrentMajorVersionNumber"), Val::Dword(d) if d >= 10));
+        assert_eq!(reg_val(nt, "ProductName"), Val::Other, "REG_SZ is not ours to overwrite");
+        assert_eq!(reg_val(nt, "no-such-value-winrust"), Val::Missing);
+        // the native start mode agrees with what sc.exe (the old way) reports, for every service debloat touches
+        for (svc, _) in services().into_iter().chain(upd_services()) {
+            let (ok, out) = run("sc.exe", &["qc", svc]);
+            let line = out.lines().find(|l| ok && l.contains("START_TYPE")).unwrap_or("");
+            let sc = if line.contains("DISABLED") { Some("disabled") } else if line.contains("DEMAND_START") { Some("demand") } else if line.contains("AUTO_START") { Some(if line.contains("DELAYED") { "delayed-auto" } else { "auto" }) } else { None };
+            assert_eq!(start_mode(svc), sc, "{svc}");
+        }
     }
 
     #[test]
     fn every_registry_item_is_hkcu_or_hklm_and_unique() {
         let mut seen = std::collections::HashSet::new();
-        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()) {
+        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()) {
             assert!(k.starts_with("HKLM\\") || k.starts_with("HKCU\\"), "{k}");
             assert!(seen.insert((k, v)), "duplicate {k} {v}");
         }
@@ -686,9 +912,9 @@ mod tests {
 
     #[test]
     fn groups_parse_and_have_own_files() {
-        let gs = ["updaters", "defender", "ntfs", "dns"].map(|g| Group::parse(g).unwrap());
+        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs"].map(|g| Group::parse(g).unwrap());
         let files: std::collections::HashSet<_> = gs.iter().map(|g| g.file()).chain([Group::Base.file()]).collect();
-        assert_eq!(files.len(), 5);
+        assert_eq!(files.len(), 7);
         assert_eq!(Group::parse("x"), None);
     }
 }

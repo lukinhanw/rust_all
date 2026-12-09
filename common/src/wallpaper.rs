@@ -1,7 +1,7 @@
 //! The user's wallpaper as the BMP the rust-explorer desktop paints (%LOCALAPPDATA%\rs-shell\wallpaper.bmp): without
 //! Explorer nothing else draws it, and its transcoder is gone too. rs-shell makes it at sign-in; the desktop remakes it when
-//! the wallpaper changes (WM_SETTINGCHANGE), so a new picture shows at once instead of after the next sign-in.
-use std::path::{Path, PathBuf};
+//! the wallpaper changes (WM_SETTINGCHANGE), so a new picture shows at once instead of after the next sign-in (#188).
+use std::{path::{Path, PathBuf}, time::SystemTime};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -33,6 +33,10 @@ pub fn bmp_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("rs-shell").join("wallpaper.bmp"))
 }
 
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
 /// Which picture the BMP was made from, next to it: path, size and time of the source.
 fn stamp_path(bmp: &Path) -> PathBuf {
     bmp.with_extension("src.txt")
@@ -40,24 +44,44 @@ fn stamp_path(bmp: &Path) -> PathBuf {
 
 /// What identifies a source picture: its path, size and modification time. Comparing only times (the BMP newer than the
 /// source = up to date) kept the old picture whenever the new one was an older file, which most photos are.
-fn stamp(src: &Path) -> Option<String> {
+fn source_stamp(src: &Path) -> Option<String> {
     let m = std::fs::metadata(src).ok()?;
     let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     Some(format!("{}\n{}\n{}", src.to_string_lossy().to_lowercase(), m.len(), t))
+}
+
+/// Changes when another picture is chosen or the current one is rewritten.
+pub fn stamp() -> (Option<PathBuf>, Option<SystemTime>) {
+    let src = source();
+    let time = src.as_deref().and_then(modified);
+    (src, time)
 }
 
 /// Makes the BMP from the current wallpaper if it was made from something else (or is missing). Returns the file to show
 /// (a .bmp wallpaper itself, else the BMP) and whether the BMP changed. A failed conversion leaves no stale or missing path
 /// behind: the old code then pointed Windows at a file that did not exist, and the desktop went black (#108, #111).
 pub fn sync() -> (Option<PathBuf>, bool) {
+    sync_inner(false)
+}
+
+/// Upstream-compatible wrapper: makes the BMP and returns the file to show (`changed` forces regeneration).
+pub fn bmp(changed: bool) -> Option<PathBuf> {
+    sync_inner(changed).0
+}
+
+fn sync_inner(force: bool) -> (Option<PathBuf>, bool) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner()); // a burst of WM_SETTINGCHANGE must not write the BMP twice at once
     let (Some(src), Some(bmp)) = (source(), bmp_path()) else { return (None, false) };
-    let Some(want) = stamp(&src) else { return (None, false) };
+    // the system wallpaper may be our own copy (rs-shell sets it): removing it here would delete the source
+    if src.to_string_lossy().eq_ignore_ascii_case(&bmp.to_string_lossy()) {
+        return (Some(src), false);
+    }
+    let Some(want) = source_stamp(&src) else { return (None, false) };
     let is_bmp = src.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp"));
     let show = |bmp: PathBuf| Some(if is_bmp { src.clone() } else { bmp });
     let stamp_file = stamp_path(&bmp);
-    if bmp.is_file() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == want) {
+    if !force && bmp.is_file() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == want) {
         return (show(bmp), false);
     }
     let _ = std::fs::create_dir_all(bmp.parent().unwrap_or(Path::new(".")));
@@ -96,7 +120,7 @@ pub fn to_bmp(src: &str, dst: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{stamp, to_bmp};
+    use super::{source_stamp, to_bmp};
 
     #[test]
     fn converts_a_jpeg_to_bmp() {
@@ -119,9 +143,9 @@ mod tests {
         std::fs::write(&a, b"aaaa").unwrap();
         std::fs::write(&b, b"aaaa").unwrap();
         // b written after a: the old time check would have called a BMP made from b up to date for a
-        assert_ne!(stamp(&a), stamp(&b));
-        assert_eq!(stamp(&a), stamp(&a));
-        assert_eq!(stamp(&dir.join("missing.png")), None);
+        assert_ne!(source_stamp(&a), source_stamp(&b));
+        assert_eq!(source_stamp(&a), source_stamp(&a));
+        assert_eq!(source_stamp(&dir.join("missing.png")), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

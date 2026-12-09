@@ -22,6 +22,7 @@ pub struct Adapter {
     pub gateway: Vec<String>,
     pub dns: Vec<String>,
     pub mac: String,
+    pub traffic: (u64, u64), // bytes received, sent since the adapter came up
     pub dhcp: bool,
     pub internet: Option<bool>, // None: Windows does not say
 }
@@ -31,6 +32,13 @@ pub fn speed_text(bits_per_sec: u64) -> Option<String> {
         0 => None,
         m if m >= 1000 => Some(tf!("{} Гбит/с", "{} Gbps", ja: "{} Gbps", pt: "{} Gbps", zh: "{} Gbps", m as f64 / 1000.0)),
         m => Some(tf!("{} Мбит/с", "{} Mbps", ja: "{} Mbps", pt: "{} Mbps", zh: "{} Mbps", m)),
+    }
+}
+
+fn bytes_text(b: u64) -> String {
+    match b as f64 / 1_048_576.0 {
+        m if m >= 1024.0 => format!("{:.1} GB", m / 1024.0),
+        m => format!("{m:.1} MB"),
     }
 }
 
@@ -75,6 +83,7 @@ impl Adapter {
         }
         out.push((t!("Адрес IP", "IP assignment", ja: "IP の割り当て", pt: "Atribuição de IP", zh: "IP 分配").into(), if self.dhcp { t!("Автоматически (DHCP)", "Automatic (DHCP)", ja: "自動 (DHCP)", pt: "Automática (DHCP)", zh: "自动 (DHCP)").into() } else { t!("Вручную", "Manual", ja: "手動", pt: "Manual", zh: "手动").into() }));
         out.push(("MAC".into(), self.mac.clone()));
+        out.push((t!("Получено / отправлено", "Received / sent", ja: "受信 / 送信", pt: "Recebido / enviado", zh: "已接收 / 已发送").into(), format!("{} / {}", bytes_text(self.traffic.0), bytes_text(self.traffic.1))));
         out
     }
 }
@@ -117,10 +126,11 @@ macro_rules! walk {
 }
 
 /// A real network card: Hyper-V switches, VPN and Wi-Fi Direct adapters say they are not hardware.
-fn hardware(a: &IP_ADAPTER_ADDRESSES_LH) -> bool {
+/// Its traffic counters (received, sent), or None for a virtual one.
+fn hardware(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<(u64, u64)> {
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     row.InterfaceLuid = a.Luid;
-    unsafe { GetIfEntry2(&mut row) == ERROR_SUCCESS && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0 }
+    unsafe { (GetIfEntry2(&mut row) == ERROR_SUCCESS && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0).then_some((row.InOctets, row.OutOctets)) }
 }
 
 /// Internet per adapter GUID, as the Network List Manager (the source of Windows' own tray icon) reports it.
@@ -168,8 +178,9 @@ pub fn adapters() -> Vec<Adapter> {
         let net = internet();
         let mut out: Vec<Adapter> = walk!(buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH)
             .into_iter()
-            .filter(|a| (a.IfType == IF_ETHERNET || a.IfType == IF_WIFI) && hardware(a))
-            .map(|a| {
+            .filter(|a| a.IfType == IF_ETHERNET || a.IfType == IF_WIFI)
+            .filter_map(|a| hardware(a).map(|t| (a, t)))
+            .map(|(a, traffic)| {
                 let mut ipv4 = vec![];
                 let mut ipv6 = vec![];
                 for u in walk!(a.FirstUnicastAddress) {
@@ -198,6 +209,7 @@ pub fn adapters() -> Vec<Adapter> {
                         v
                     }),
                     mac,
+                    traffic,
                     dhcp: unsafe { a.Anonymous2.Flags } & IP_ADAPTER_DHCP_ENABLED != 0,
                     internet: id.and_then(|id| net.iter().find(|(g, _)| *g == id).map(|&(_, on)| on)),
                 }
@@ -214,7 +226,7 @@ mod tests {
     use super::*;
 
     fn eth(up: bool, ip: [u8; 4], internet: Option<bool>) -> Adapter {
-        Adapter { name: "Ethernet".into(), desc: String::new(), wifi: false, up, speed: 1_000_000_000, ipv4: vec![(Ipv4Addr::from(ip), 24)], ipv6: vec![], gateway: vec![], dns: vec![], mac: String::new(), dhcp: true, internet }
+        Adapter { name: "Ethernet".into(), desc: String::new(), wifi: false, up, speed: 1_000_000_000, ipv4: vec![(Ipv4Addr::from(ip), 24)], ipv6: vec![], gateway: vec![], dns: vec![], mac: String::new(), traffic: (0, 0), dhcp: true, internet }
     }
 
     #[test]

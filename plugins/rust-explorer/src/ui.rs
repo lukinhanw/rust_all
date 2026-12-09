@@ -12,8 +12,10 @@ pub use winrust_common::style::{pal, ui_face};
 use winrust_common::{lang, Lang, t, tf};
 fn light_ui() -> bool { winrust_common::style::style().light() || wxp::on() }
 // sunk surfaces: darker than the window on the dark styles, white on the light one (and ice-white in Super WXP)
-pub fn listbg() -> u32 { if w12::on() { w12::CARD } else if wxp::on() { winrust_common::style::rgb(248, 251, 255) } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
-pub fn pill() -> u32 { if wxp::on() { winrust_common::style::rgb(255, 255, 255) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+// a background the user picked is used as is: darkened, a white one turned grey (#355)
+fn own_bg() -> bool { winrust_common::style::custom_colors().is_some_and(|c| c[0] != u32::MAX) }
+pub fn listbg() -> u32 { if w12::on() { w12::CARD } else if wxp::on() { winrust_common::style::rgb(248, 251, 255) } else if own_bg() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
+pub fn pill() -> u32 { if wxp::on() { winrust_common::style::rgb(255, 255, 255) } else if own_bg() || winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
 fn list_text() -> u32 { if wxp::on() { winrust_common::style::rgb(24, 34, 52) } else { pal().text } }
 fn list_dim() -> u32 { if wxp::on() { winrust_common::style::rgb(92, 112, 140) } else { pal().dim } }
 fn list_sel() -> u32 { if w12::on() { w12::ACCENT } else if wxp::on() { winrust_common::style::rgb(32, 122, 232) } else { pal().accent } }
@@ -273,7 +275,7 @@ thread_local! {
 }
 
 /// "Today, 09:48" / "Yesterday, 21:50" for recent files, the plain date otherwise.
-fn friendly_date(ft: u64) -> String {
+pub(crate) fn friendly_date(ft: u64) -> String {
     let s = date_text(ft);
     let mut now: windows_sys::Win32::Foundation::FILETIME = unsafe { std::mem::zeroed() };
     unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
@@ -297,7 +299,7 @@ fn items_text(k: usize) -> String {
         Lang::Ja => format!("{k} 個の項目"),
         Lang::Pt => format!("{k} ite{}", if k == 1 { "m" } else { "ns" }),
         Lang::Zh => format!("{k} 个项目"),
-        Lang::En => format!("{k} item{}", if k == 1 { "" } else { "s" }),
+        Lang::En | Lang::Cs => format!("{k} item{}", if k == 1 { "" } else { "s" }),
     }
 }
 
@@ -377,7 +379,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SelectObject(dc, of);
                 return CDRF_SKIPDEFAULT as isize;
             }
-            let sel = SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
+            let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0; // or a drag is over it
             let soft = w12::on(); // W12: a soft blue selection with dark text, like Windows 11's
             let hot = ROWHOT.get() == i as isize || crate::DROP_ROW.load(std::sync::atomic::Ordering::Relaxed) == i as isize; // also a folder a drag would drop into
             let focus = GetFocus() == list;
@@ -438,6 +440,9 @@ pub unsafe fn fit_columns(list: HWND) {
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
     SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
 }
+
+/// The list row under the pointer (-1: none), kept by the list's subclass.
+pub fn row_hot() -> isize { ROWHOT.get() }
 
 /// Repaints one row (hover moved on or off it).
 unsafe fn redraw_row(list: HWND, i: isize) {
@@ -663,7 +668,7 @@ pub fn gdiplus_start() {
 }
 
 /// Fills `r` (right / bottom exclusive) in `c`; `rad` > 0 rounds the corners (rad = corner diameter), anti-aliased.
-unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
+pub unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     fill_raw(dc, r, c, if winrust_common::style::style().square() { 0 } else { rad });
 }
 
@@ -1203,6 +1208,7 @@ thread_local! {
     static NAV: RefCell<Vec<NavItem>> = const { RefCell::new(Vec::new()) };
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
+    static NAVSCROLL: Cell<i32> = const { Cell::new(0) }; // px the pane is scrolled down (many drives, #326)
 }
 
 /// Folders the user pinned to Quick access: %APPDATA%\WinRust\rust-explorer-pins.txt, one path per line.
@@ -1224,6 +1230,40 @@ pub fn toggle_pin(p: &Path) {
     if !h.is_null() { nav_init(h); nav_dirty(); }
 }
 
+/// Reads the drives again: one was plugged in or removed (#186).
+pub fn nav_refresh() {
+    let h = NAVWND.get() as HWND;
+    if !h.is_null() { nav_init(h); nav_dirty(); }
+}
+
+pub fn nav_window() -> isize { NAVWND.get() }
+
+/// The pane's item at height `y` and the folder it opens (for a drop onto it).
+pub fn nav_at(y: i32) -> Option<(usize, PathBuf)> { nav_hit(y).and_then(|i| nav_path(i).map(|p| (i, p))) }
+
+/// Lights the item a drag is over (-1: none).
+pub fn nav_hot(i: i32) {
+    if NAVHOT.replace(i) != i { nav_dirty(); }
+}
+
+/// The installed Linux distributions, from the registry: asking the \\wsl.localhost share would start them.
+fn wsl_distros() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::*;
+    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+    let (mut out, mut k) = (vec![], ptr::null_mut());
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w(LXSS).as_ptr(), 0, KEY_READ, &mut k) != 0 { return out; }
+        for i in 0.. {
+            let (mut name, mut n) = ([0u16; 64], 64u32);
+            if RegEnumKeyExW(k, i, name.as_mut_ptr(), &mut n, ptr::null(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) != 0 { break; }
+            let key = format!(r"HKCU\{LXSS}\{}", String::from_utf16_lossy(&name[..n as usize]));
+            out.extend(winrust_common::reg::get_text(&key, "DistributionName").filter(|d| !d.starts_with("docker-desktop")));
+        }
+        RegCloseKey(k);
+    }
+    out
+}
+
 pub fn nav_init(h: HWND) {
     NAVWND.set(h as isize);
     let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
@@ -1242,6 +1282,10 @@ pub fn nav_init(h: HWND) {
         let Some(p) = crate::sh::known_dir(id).filter(|p| p.is_dir()) else { continue };
         v.push(NavItem { title: lbl.into(), path: p, glyph: g, cap: None });
     }
+    if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
+        v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
+    }
+    v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     for p in pins() {
         if p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E8B7}", cap: None }); }
     }
@@ -1269,6 +1313,12 @@ pub fn nav_init(h: HWND) {
             let base = if name.is_empty() { t!("Локальный диск", "Local Disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘") } else { &name };
             v.push(NavItem { title: format!("{base} ({letter}:)"), path: PathBuf::from(root), glyph: "\u{EDA2}", cap });
         }
+    }
+    for d in wsl_distros() {
+        v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
+    }
+    if !crate::sh::portable_devices().is_empty() {
+        v.push(NavItem { title: crate::sh::PORTABLE.into(), path: PathBuf::from(crate::sh::PORTABLE), glyph: "\u{E8EA}", cap: None }); // cell phone glyph
     }
     NAV.with_borrow_mut(|n| *n = v);
 }
@@ -1342,6 +1392,8 @@ unsafe extern "system" fn search_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _i
 pub fn nav_items() -> Vec<(String, PathBuf, &'static str, Option<(u64, u64)>)> {
     NAV.with_borrow(|n| n.iter().map(|it| (it.title.clone(), it.path.clone(), it.glyph, it.cap)).collect())
 }
+
+pub fn nav_wnd() -> HWND { NAVWND.get() as HWND }
 
 pub fn nav_path(i: usize) -> Option<PathBuf> {
     NAV.with_borrow(|n| n.get(i).map(|x| x.path.clone()).filter(|p| !p.as_os_str().is_empty()))
@@ -1419,6 +1471,19 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     if !main.is_null() { status_dirty(main); }
 }
 
+/// The pane's scroll offset after moving by `by` px: never past the first or the last item.
+fn nav_clamp(cur: i32, by: i32, content: i32, view: i32) -> i32 {
+    (cur + by).min(content - view).max(0)
+}
+
+unsafe fn nav_scroll(hwnd: HWND, by: i32) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let content = NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>()) + sc(16);
+    let s = nav_clamp(NAVSCROLL.get(), by, content, cr.bottom);
+    if NAVSCROLL.replace(s) != s { InvalidateRect(hwnd, ptr::null(), 0); }
+}
+
 /// Item under y (None over headings or empty space).
 fn nav_hit(y: i32) -> Option<usize> {
     if w12::on() {
@@ -1433,7 +1498,7 @@ fn nav_hit(y: i32) -> Option<usize> {
             wxp::nav_hit(y, &flags)
         });
     }
-    let mut top = sc(TOOL_H);
+    let mut top = sc(TOOL_H) - NAVSCROLL.get();
     NAV.with_borrow(|n| {
         for (i, it) in n.iter().enumerate() {
             let hgt = nav_h(it);
@@ -1448,6 +1513,7 @@ fn nav_hit(y: i32) -> Option<usize> {
 fn panel_bg() -> u32 { mix(listbg(), pal().text, if winrust_common::style::style().light() { 0.04 } else { 0.09 }) }
 
 unsafe fn paint_nav(hwnd: HWND) {
+    nav_scroll(hwnd, 0); // the window grew or a drive left: back inside the list
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
@@ -1498,7 +1564,7 @@ unsafe fn paint_nav(hwnd: HWND) {
     SelectClipRgn(dc, clip);
     NAV.with_borrow(|n| {
         let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && cur.starts_with(&it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| it.path.as_os_str().len()).map(|(i, _)| i);
-        let mut y = sc(TOOL_H);
+        let mut y = sc(TOOL_H) - NAVSCROLL.get();
         for (i, it) in n.iter().enumerate() {
             if it.path.as_os_str().is_empty() {
                 SelectObject(dc, f_head);
@@ -1577,6 +1643,8 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             if NAVHOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
         }
         WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
+        // one wheel notch (120) = two rows
+        WM_MOUSEWHEEL => nav_scroll(h, -i32::from((wp >> 16) as u16 as i16) * sc(NAV_ROW * 2) / 120),
         WM_LBUTTONDOWN => {
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
@@ -1588,7 +1656,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_RBUTTONUP => {
-            // right click on a pinned folder: unpin it
+            // right click on a pinned folder: unpin it; otherwise shell context menu (Eject etc.)
             if let Some(p) = nav_hit(y).and_then(nav_path).filter(|p| pins().contains(p)) {
                 let menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, 1, w(t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定")).as_ptr());
@@ -1597,9 +1665,23 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
                 DestroyMenu(menu);
                 if id == 1 { toggle_pin(&p); }
+            } else if let Some(i) = nav_hit(y) {
+                PostMessageW(GetParent(h), WM_UI, 22, i as isize);
             }
         }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     0
+}
+
+#[cfg(test)]
+mod nav_tests {
+    #[test]
+    fn pane_scroll_stays_inside_the_list() {
+        use super::nav_clamp;
+        assert_eq!(nav_clamp(0, -50, 900, 400), 0);
+        assert_eq!(nav_clamp(0, 50, 900, 400), 50);
+        assert_eq!(nav_clamp(480, 50, 900, 400), 500);
+        assert_eq!(nav_clamp(500, 0, 300, 400), 0); // everything fits
+    }
 }

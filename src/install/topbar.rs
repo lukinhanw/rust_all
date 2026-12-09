@@ -89,6 +89,9 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
     let _ = profile_uninstall();
     let r = run(bar_dir().join("topbar.exe").to_str().unwrap(), &["--restore"]); // a killed bar cannot restore the taskbar itself
+    if !rx_dir().join("rust-explorer.exe").is_file() {
+        winrust_common::settings::ensure_explorer_shell(); // with rust-explorer still there, rs-shell keeps the session
+    }
     let _ = fs::remove_dir_all(bar_dir());
     cleaner_release(tm_dir().join("rtaskmgr-win32.exe").is_file());
     r

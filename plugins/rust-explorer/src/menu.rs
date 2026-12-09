@@ -67,6 +67,16 @@ pub unsafe fn add_opt(m: HMENU, id: usize, text: &str, glyph: Option<&'static st
     insert(m, id, Item { text: text.to_string(), glyph, sub: sub.is_some(), sep: false, mark }, sub, disabled);
 }
 
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn item(m: HMENU, id: usize, glyph: &'static str, text: &str, checked: bool) {
+    add(m, id, text, Some(glyph), None, if checked { Mark::Tick } else { Mark::None });
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn submenu(m: HMENU, glyph: &'static str, text: &str, sub: HMENU) {
+    add(m, 0, text, Some(glyph), Some(sub), Mark::None);
+}
+
 /// A thin line between groups.
 #[allow(unsafe_op_in_unsafe_fn)]
 pub unsafe fn sep(m: HMENU) {
@@ -302,4 +312,13 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
     for f in [fi, ft, fs] { DeleteObject(f as HGDIOBJ); }
     ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom); // keeps Windows' own submenu arrow out of the row
     true
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn message(_h: HWND, m: u32, lp: LPARAM) -> bool {
+    match m {
+        WM_MEASUREITEM => measure(lp),
+        WM_DRAWITEM => draw(lp),
+        _ => false,
+    }
 }

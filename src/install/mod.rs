@@ -8,7 +8,8 @@ mod session;
 mod taskmgr;
 mod tools;
 mod topbar;
-pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*};
+mod trial;
+pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*, trial::*};
 
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
@@ -133,26 +134,10 @@ pub(crate) fn program_files() -> PathBuf {
 // Checkpoint-Computer can hang for good on some machines (the shadow copy is taken, the cmdlet never returns), which
 // froze the install at its first plugin: after 60 s it is abandoned and the install goes on.
 pub(crate) fn checkpoint() -> Result<(), String> {
-    let mut c = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Checkpoint-Computer -Description 'Plugin Launcher' -RestorePointType MODIFY_SETTINGS"])
-        .creation_flags(0x0800_0000)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("powershell: {e}"))?;
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        match c.try_wait().map_err(|e| e.to_string())? {
-            Some(s) if s.success() => return Ok(()),
-            Some(s) => return Err(format!("Checkpoint-Computer: {s}")),
-            None if std::time::Instant::now() >= end => {
-                let _ = c.kill();
-                let _ = c.wait();
-                return Err("Checkpoint-Computer: no answer after 60 s".into());
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(250)),
-        }
-    }
+    // a stuck System Restore must not hold the whole install (#331); powershell is left to finish on its own
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-Command", "Checkpoint-Computer -Description 'Plugin Launcher' -RestorePointType MODIFY_SETTINGS"])));
+    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| Err("Checkpoint-Computer: > 60 s".into()))
 }
 
 // Shared by the window and the command line, so both do exactly the same thing.

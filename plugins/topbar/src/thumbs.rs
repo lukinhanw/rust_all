@@ -216,10 +216,10 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     unregister(pv, &mut ids);
     SetWindowRgn(pv, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
     if vert() {
-        let y = (cx - h / 2).clamp(sc(4), sch - h - sc(4));
+        let y = (cx - h / 2).min(sch - h - sc(4)).max(sc(4));
         SetWindowPos(pv, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
-        let x = (cx - w / 2).clamp(sc(4), scw - w - sc(4));
+        let x = (cx - w / 2).min(scw - w - sc(4)).max(sc(4));
         SetWindowPos(pv, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     let ids = register(pv, &wins, &rects);
@@ -292,10 +292,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 }
             } else {
                 hide_preview();
-                if IsIconic(w) != 0 {
-                    ShowWindow(w, SW_RESTORE);
-                }
-                force_fg(w);
+                bring(w);
             }
         }
         WM_TIMER if wp == 1 => {
