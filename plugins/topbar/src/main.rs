@@ -45,6 +45,7 @@ mod mag; // the dock's magnification
 mod appmenu; // the app's menus on the menu bar
 mod wxp; // Super WXP: modern Windows XP taskbar
 mod w12; // W12: a floating bar of light-glass capsules
+mod w12_corners; // W12: click-through rounded corner overlays for maximized/fullscreen windows
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -825,6 +826,7 @@ unsafe fn place(hwnd: HWND) {
         SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h() + mag::head(), SWP_NOACTIVATE);
     }
     menubar::place();
+    w12_corners::sync(hwnd);
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -2032,6 +2034,7 @@ unsafe fn fs_update(hwnd: HWND) {
             KillTimer(hwnd, 3);
         }
     }
+    w12_corners::sync(hwnd);
 }
 
 thread_local! {
@@ -3625,6 +3628,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP => clip::start(),
         CLIPHIST => cliphist::show(),
         roundmax::ROUND_MAX => roundmax::later(wp as HWND),
+        w12_corners::CORNER_SYNC => w12_corners::sync(hwnd),
         VOLKEY => {
             menubar::set_from_top(dock()); // the speaker is on the menu bar in the dock style
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
@@ -3640,6 +3644,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WIN_DIRTY.set(false);
             hide_taskbar_if_shown();
             refresh_windows();
+            w12_corners::sync(hwnd);
             fit_dock(hwnd);
             repaint_if_changed(hwnd, false);
         }
@@ -3777,6 +3782,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             show_taskbar(OLD_STATE.get());
             forget_taskbar_state();
             DestroyWindow(HOST.replace(null_mut()));
+            w12_corners::destroy();
             announce(); // icons go back to explorer's tray
             PostQuitMessage(0);
         }
@@ -3911,6 +3917,7 @@ fn main() {
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
         roundmax::start(); // a window being maximized turns into a full-size one with round corners
         roundmax::all_now();
+        w12_corners::sync(hwnd);
         // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
         // LOCATIONCHANGE: it fires for every caret and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
         for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {

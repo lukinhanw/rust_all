@@ -36,7 +36,11 @@ pub(crate) fn on() -> bool {
 
 /// Active only when turned on and the selected theme is the floating dock.
 pub(crate) fn active() -> bool {
-    on() && winrust_common::style::style() == winrust_common::style::Style::Dock
+    active_for(winrust_common::style::style(), on())
+}
+
+fn active_for(s: winrust_common::style::Style, dock_on: bool) -> bool {
+    s == winrust_common::style::Style::Dock && dock_on
 }
 
 pub(crate) fn set_on(v: bool) {
@@ -89,10 +93,14 @@ unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, w: HWND, id: i32, chil
         return; // whole top-level windows only
     }
     let max = IsZoomed(w) != 0 && IsWindowVisible(w) != 0;
-    let new = SEEN.with_borrow_mut(|s| if max { s.insert(w as usize) } else { s.remove(&(w as usize)); false });
+    let changed = SEEN.with_borrow_mut(|s| if max { s.insert(w as usize) } else { s.remove(&(w as usize)) });
     let bar = crate::BAR.load(Relaxed) as HWND;
-    if new && !bar.is_null() && active() {
-        PostMessageW(bar, ROUND_MAX, w as usize, 0);
+    if !bar.is_null() {
+        if max && changed && active() {
+            PostMessageW(bar, ROUND_MAX, w as usize, 0);
+        } else if changed && winrust_common::style::style() == winrust_common::style::Style::W12 {
+            PostMessageW(bar, crate::w12_corners::CORNER_SYNC, 0, 0);
+        }
     }
 }
 
@@ -229,5 +237,20 @@ pub(crate) unsafe fn zoom(w: HWND) {
     SetWindowPos(w, null_mut(), a.left - l, a.top - t, aw + l + rr, ah + t + b, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     if GetWindowPlacement(w, &mut p) != 0 {
         ZOOMS.with_borrow_mut(|z| z.insert(w as usize, (before, p.rcNormalPosition)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::active_for;
+    use winrust_common::style::Style;
+
+    #[test]
+    fn active_follows_style() {
+        assert!(active_for(Style::Dock, true));
+        assert!(!active_for(Style::Dock, false));
+        assert!(!active_for(Style::W12, true));
+        assert!(!active_for(Style::SuperWxp, true));
+        assert!(!active_for(Style::Normal, true));
     }
 }
