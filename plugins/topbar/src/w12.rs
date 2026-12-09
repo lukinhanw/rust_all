@@ -8,6 +8,10 @@ use windows_sys::Win32::Graphics::GdiPlus::*;
 
 /// Hit id of the quick action.
 pub(crate) const QUICK: i32 = -18;
+/// Hit ids of the AI usage capsule columns (Claude, Antigravity, GPT).
+pub(crate) const AI_CLAUDE: i32 = -19;
+pub(crate) const AI_AGY: i32 = -20;
+pub(crate) const AI_GPT: i32 = -21;
 /// Hit id of system app `k` while it has no window open (with a window it is that window's button index).
 pub(crate) const SYS0: i32 = -2500;
 const TRAY_CELL: i32 = 34; // a status icon cell, before scaling
@@ -53,10 +57,11 @@ struct Cfg {
     quick: u8,
     apps: u32,
     custom: Vec<String>,
+    ai: bool,
 }
 
 thread_local! {
-    static CFG: RefCell<Option<Cfg>> = const { RefCell::new(None) }; // (quick action, bit k = system app k shown, custom app paths)
+    static CFG: RefCell<Option<Cfg>> = const { RefCell::new(None) }; // (quick action, bit k = system app k shown, custom app paths, ai capsule)
     static ICONS: RefCell<HashMap<(u8, usize, i32), (isize, String)>> = RefCell::new(HashMap::new()); // (kind, k, px) -> icon, what to open
     static MATCH: RefCell<HashMap<usize, Option<usize>>> = RefCell::new(HashMap::new()); // window -> system app it belongs to
 }
@@ -65,13 +70,14 @@ fn cfg_file() -> PathBuf {
     appdata_file("topbar-w12.txt")
 }
 
-/// "quick=0\napps=0,1,2,3\ncustom=..." -> Cfg; unknown or broken lines keep the defaults.
+/// "quick=0\napps=0,1,2,3\ncustom=...\nai=1" -> Cfg; unknown or broken lines keep the defaults.
 fn parse_cfg(s: &str) -> Cfg {
-    let (mut quick, mut apps, mut custom) = (0u8, 0b1111u32, Vec::<String>::new());
+    let (mut quick, mut apps, mut custom, mut ai) = (0u8, 0b1111u32, Vec::<String>::new(), true);
     for l in s.lines() {
         match l.split_once('=') {
             Some(("quick", v)) => quick = v.trim().parse().ok().filter(|&v: &u8| (v as usize) < QUICK_N).unwrap_or(0),
             Some(("apps", v)) => apps = v.split(',').filter_map(|k| k.trim().parse::<u32>().ok()).filter(|&k| (k as usize) < KNOWN.len()).fold(0, |m, k| m | 1 << k),
+            Some(("ai", v)) => ai = v.trim() != "0",
             Some(("custom", v)) => {
                 let p = v.trim();
                 if !p.is_empty() && custom.len() < 48 && !custom.iter().any(|x| x.eq_ignore_ascii_case(p)) {
@@ -81,7 +87,7 @@ fn parse_cfg(s: &str) -> Cfg {
             _ => {}
         }
     }
-    Cfg { quick, apps, custom }
+    Cfg { quick, apps, custom, ai }
 }
 
 fn cfg() -> Cfg {
@@ -95,7 +101,7 @@ fn cfg() -> Cfg {
 
 fn save_cfg(c: Cfg) {
     let apps: Vec<String> = (0..KNOWN.len()).filter(|k| c.apps & 1 << k != 0).map(|k| k.to_string()).collect();
-    let mut out = format!("quick={}\napps={}\n", c.quick, apps.join(","));
+    let mut out = format!("quick={}\napps={}\nai={}\n", c.quick, apps.join(","), u8::from(c.ai));
     for p in &c.custom {
         out.push_str("custom=");
         out.push_str(p);
@@ -129,6 +135,28 @@ pub(crate) fn toggle_sys(k: usize) {
     let mut c = cfg();
     c.apps ^= 1 << k;
     save_cfg(c);
+}
+pub(crate) fn ai_shown() -> bool {
+    cfg().ai
+}
+pub(crate) fn toggle_ai() {
+    let mut c = cfg();
+    c.ai = !c.ai;
+    save_cfg(c);
+}
+pub(crate) unsafe fn ai_menu(cx: i32) {
+    let items = vec![
+        fly::MItem::new(t!("Обновить сейчас", "Refresh now", ja: "今すぐ更新", pt: "Atualizar agora", zh: "立即刷新")),
+        fly::MItem::new(t!("Скрыть монитор ИИ", "Hide AI usage monitor", ja: "AI 使用モニターを隠す", pt: "Ocultar monitor de IA", zh: "隐藏 AI 用量监控")),
+    ];
+    fly::menu(cx, None, items, |i| {
+        if i == 0 {
+            crate::ai_usage::refresh_now();
+        } else {
+            toggle_ai();
+            crate::settings::relook(true);
+        }
+    });
 }
 pub(crate) fn custom_items() -> Vec<String> {
     cfg().custom.iter().map(|p| custom_name(p)).collect()
@@ -353,6 +381,15 @@ pub(crate) unsafe fn sys_menu(cx: i32) {
 
 /// Tooltip of a W12-only element.
 pub(crate) fn tip(h: i32) -> Option<String> {
+    if h == AI_CLAUDE {
+        return Some(crate::ai_usage::tooltip_for(0));
+    }
+    if h == AI_AGY {
+        return Some(crate::ai_usage::tooltip_for(1));
+    }
+    if h == AI_GPT {
+        return Some(crate::ai_usage::tooltip_for(2));
+    }
     if h == QUICK {
         let (a, b) = quick_names(quick());
         return Some(format!("{a} · {b}"));
@@ -408,6 +445,7 @@ unsafe fn sys_of(b: &Btn) -> Option<usize> {
 
 pub(crate) struct W12Layout {
     pub caps: Vec<(i32, i32)>,         // each capsule drawn, left / right
+    pub ai: Option<(i32, i32)>,
     pub quick: Option<(i32, i32)>,
     pub apps: Vec<(usize, i32, i32)>,  // (button index in BTNS, left, right)
     pub core: [(i32, i32, i32); 3],    // (hit id, left, right): search, Start, Task View
@@ -454,14 +492,15 @@ pub(crate) fn layout(w: i32) -> W12Layout {
         Some(&(_, i, _)) => Some((i as i32, k)),
         None => (!unsafe { sys_icon(k, icon_px()) }.0.is_null()).then_some((SYS0 + k as i32, k)),
     }).collect();
+    let ai_w = if ai_shown() { sc(234) } else { 0 };
     let quick_w = if quick() < QUICK_N - 1 { sc(206) } else { 0 };
     let tray_n = bar_idx().len() as i32;
     let cell = sc(TRAY_CELL);
     let tray_w = 2 * pad + sc(30) + tray_n * sc(28) + cell * (3 + (BAT.get().0 >= 0) as i32) + sc(78);
     // apps cells shrink when everything would not fit on the screen
     let cx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let n_caps = 3 + (quick_w > 0) as i32 + (!apps_idx.is_empty()) as i32 + (!sys_ids.is_empty()) as i32;
-    let fixed = quick_w + (3 + sys_ids.len() as i32) * cw + tray_w + 2 * pad * (n_caps - 2) + gap * (n_caps - 1);
+    let n_caps = 3 + (ai_w > 0) as i32 + (quick_w > 0) as i32 + (!apps_idx.is_empty()) as i32 + (!sys_ids.is_empty()) as i32;
+    let fixed = ai_w + quick_w + (3 + sys_ids.len() as i32) * cw + tray_w + 2 * pad * (n_caps - 2) + gap * (n_caps - 1);
     let acw = if apps_idx.is_empty() { cw } else { ((cx - sc(16) - fixed - 2 * pad) / apps_idx.len() as i32).clamp(sc(28), cw) };
 
     let mut x = 0;
@@ -473,6 +512,10 @@ pub(crate) fn layout(w: i32) -> W12Layout {
         *x += gap;
         l
     };
+    let ai = (ai_w > 0).then(|| {
+        let l = open(&mut x, ai_w);
+        (l, l + ai_w)
+    });
     let quick = (quick_w > 0).then(|| {
         let l = open(&mut x, quick_w);
         (l, l + quick_w)
@@ -512,6 +555,7 @@ pub(crate) fn layout(w: i32) -> W12Layout {
     let sh = |v: (i32, i32)| (v.0 + off, v.1 + off);
     W12Layout {
         caps: caps.into_iter().map(sh).collect(),
+        ai: ai.map(sh),
         quick: quick.map(sh),
         apps: apps.into_iter().map(|(i, l, r)| (i, l + off, r + off)).collect(),
         core: core.map(|(i, l, r)| (i, l + off, r + off)),
@@ -526,8 +570,19 @@ pub(crate) fn width() -> i32 {
     layout(0).total
 }
 
+fn ai_col_spans(a: i32, b: i32) -> [(i32, i32, i32); 3] {
+    let inner_l = a + sc(10);
+    let col_gap = sc(8);
+    let col_w = ((b - a - sc(20) - col_gap * 2) / 3).max(sc(48));
+    let x1 = inner_l + col_w + col_gap / 2;
+    let x2 = inner_l + 2 * (col_w + col_gap) - col_gap / 2;
+    [(AI_CLAUDE, a, x1), (AI_AGY, x1, x2), (AI_GPT, x2, b)]
+}
+
 fn spans(l: &W12Layout) -> impl Iterator<Item = (i32, i32, i32)> + '_ {
-    l.quick.map(|(a, b)| (QUICK, a, b)).into_iter()
+    l.ai.into_iter()
+        .flat_map(|(a, b)| ai_col_spans(a, b))
+        .chain(l.quick.map(|(a, b)| (QUICK, a, b)))
         .chain(l.apps.iter().map(|&(i, a, b)| (i as i32, a, b)))
         .chain(l.core.iter().copied())
         .chain(l.sys.iter().map(|&(i, _, a, b)| (i, a, b)))
@@ -552,6 +607,11 @@ pub(crate) fn btn_span(w: i32, i: usize) -> Option<(i32, i32)> {
 /// The apps capsule's buttons, for dragging them into another order.
 pub(crate) fn bounds(w: i32) -> Vec<(usize, i32, i32)> {
     layout(w).apps
+}
+
+/// Right edge (bar-local x) of the rightmost capsule (the tray/clock block).
+pub(crate) fn right_edge(w: i32) -> i32 {
+    layout(w).caps.last().map_or(w, |&(_, r)| r)
 }
 
 // ---------- painting ----------
@@ -664,6 +724,51 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     }
     for &(a, b) in &l.caps {
         capsule(g, a, b, top, bot);
+    }
+
+    // AI session usage capsule (Claude, Antigravity, GPT) on the far left
+    if let Some((a, b)) = l.ai {
+        let snap = crate::ai_usage::snapshot();
+        let entries = [
+            (AI_CLAUDE, "CLD", rgb(217, 119, 87), &snap.claude),
+            (AI_AGY, "AGY", rgb(66, 133, 244), &snap.antigravity),
+            (AI_GPT, "GPT", rgb(16, 163, 127), &snap.gpt),
+        ];
+        let inner_l = a + sc(10);
+        let col_gap = sc(8);
+        let col_w = ((b - a - sc(20) - col_gap * 2) / 3).max(sc(48));
+        let bar_h = sc(5).max(3);
+        let row_top = mid - sc(13);
+        let bar_y = mid + sc(6);
+        for (idx, &(col_id, lbl, brand, m)) in entries.iter().enumerate() {
+            let x0 = inner_l + idx as i32 * (col_w + col_gap);
+            let col_r = RECT { left: x0 - sc(3), top: top + sc(4), right: x0 + col_w + sc(3), bottom: bot - sc(4) };
+            tint(dc, col_id, hot == col_id, col_r);
+            let dot_s = sc(6).max(4);
+            let dp = round_path(x0 as f32, (row_top + sc(4)) as f32, dot_s as f32, dot_s as f32, (dot_s / 2) as f32);
+            fill_solid_path(g, dp, argb(brand, 0.95));
+            GdipDeletePath(dp);
+            SelectObject(dc, f_small);
+            text(dc, lbl, RECT { left: x0 + dot_s + sc(3), top: row_top, right: x0 + col_w - sc(24), bottom: row_top + sc(15) }, ink, DT_LEFT);
+            let (val_s, col) = match m.pct {
+                Some(p) => {
+                    let c = if p >= 90.0 { rgb(215, 45, 45) } else if p >= 75.0 { rgb(210, 120, 0) } else { brand };
+                    (format!("{:.0}%", p.clamp(0.0, 100.0)), c)
+                }
+                None => ("--".to_string(), pal().dim),
+            };
+            SelectObject(dc, f_txt);
+            text(dc, &val_s, RECT { left: x0 + col_w - sc(32), top: row_top - sc(1), right: x0 + col_w, bottom: row_top + sc(15) }, if m.pct.is_some_and(|p| p >= 75.0) { col } else { ink }, DT_RIGHT);
+            let tp = round_path(x0 as f32, bar_y as f32, col_w as f32, bar_h as f32, (bar_h as f32) / 2.0);
+            fill_solid_path(g, tp, argb(rgb(30, 40, 70), 0.14));
+            GdipDeletePath(tp);
+            if let Some(p) = m.pct {
+                let fw = ((col_w as f32) * (p.clamp(0.0, 100.0) as f32 / 100.0)).max(bar_h as f32);
+                let fp = round_path(x0 as f32, bar_y as f32, fw.min(col_w as f32), bar_h as f32, (bar_h as f32) / 2.0);
+                fill_solid_path(g, fp, argb(col, 0.92));
+                GdipDeletePath(fp);
+            }
+        }
     }
 
     // the quick action: its app's icon, a title and the app's name
@@ -824,13 +929,13 @@ mod tests {
 
     #[test]
     fn config_parses_with_defaults() {
-        assert_eq!(parse_cfg(""), Cfg { quick: 0, apps: 0b1111, custom: vec![] });
-        assert_eq!(parse_cfg("quick=2\napps=1,3,6"), Cfg { quick: 2, apps: 0b100_1010, custom: vec![] });
-        assert_eq!(parse_cfg("quick=99\napps=x,0,42"), Cfg { quick: 0, apps: 0b1, custom: vec![] });
-        assert_eq!(parse_cfg("apps="), Cfg { quick: 0, apps: 0, custom: vec![] });
+        assert_eq!(parse_cfg(""), Cfg { quick: 0, apps: 0b1111, custom: vec![], ai: true });
+        assert_eq!(parse_cfg("quick=2\napps=1,3,6\nai=0"), Cfg { quick: 2, apps: 0b100_1010, custom: vec![], ai: false });
+        assert_eq!(parse_cfg("quick=99\napps=x,0,42"), Cfg { quick: 0, apps: 0b1, custom: vec![], ai: true });
+        assert_eq!(parse_cfg("apps=\nai=1"), Cfg { quick: 0, apps: 0, custom: vec![], ai: true });
         assert_eq!(
             parse_cfg("quick=1\napps=0\ncustom=C:\\Apps\\Foo.exe\ncustom=c:\\apps\\foo.exe\ncustom=  \ncustom=D:\\Bar.lnk"),
-            Cfg { quick: 1, apps: 1, custom: vec!["C:\\Apps\\Foo.exe".into(), "D:\\Bar.lnk".into()] }
+            Cfg { quick: 1, apps: 1, custom: vec!["C:\\Apps\\Foo.exe".into(), "D:\\Bar.lnk".into()], ai: true }
         );
     }
 

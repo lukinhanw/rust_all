@@ -48,6 +48,7 @@ mod mag; // the dock's magnification
 mod appmenu; // the app's menus on the menu bar
 mod wxp; // Super WXP: modern Windows XP taskbar
 mod w12; // W12: a floating bar of light-glass capsules
+mod ai_usage; // W12: AI session usage monitor (Claude, Antigravity, GPT)
 mod w12_corners; // W12: click-through rounded corner overlays for maximized/fullscreen windows
 mod wmi;
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
@@ -245,7 +246,7 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion }
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, NoClickPreview, OwnMonitor, PrtScRegion }
 pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
@@ -261,7 +262,7 @@ pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::MemWidget, "topbar-widget-memory.txt"),
     (Opt::NoStore, "topbar-no-store.txt"),
     (Opt::NoAltHover, "topbar-no-alttab-hover.txt"),
-    (Opt::ClickPreview, "topbar-click-preview.txt"),
+    (Opt::NoClickPreview, "topbar-no-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
 ];
@@ -4163,6 +4164,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
         KEYB if left => fly::touch_keyboard(),
         GEAR => bar_settings(),
+        w12::AI_CLAUDE | w12::AI_AGY | w12::AI_GPT if left => ai_usage::refresh_now(),
+        w12::AI_CLAUDE | w12::AI_AGY | w12::AI_GPT => {
+            w12::ai_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h))
+        }
         w12::QUICK if left => w12::run_quick(),
         w12::QUICK => w12::quick_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
         k if (w12::SYS0..w12::SYS0 + 64).contains(&k) => {
@@ -4202,7 +4207,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 (Some(_), true) if wins.len() > 1 => {
                     let bar = BAR.load(Relaxed) as HWND;
                     KillTimer(bar, 2); // the pending hover timer would re-lay the cards out a moment later
-                    if opt(Opt::ClickPreview) == 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
+                    if opt(Opt::NoClickPreview) != 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
                         app_menu(bar, h); // (#358)
                     }
                 }
@@ -4529,7 +4534,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 press(h);
             }
             if h == NONE && msg == WM_RBUTTONDOWN {
-                fly::context_menu(x); // right click on an empty spot
+                fly::context_menu(if vert() { x } else { bar_x_w().0 + x }); // right click on an empty spot
             } else if h >= 1 && msg == WM_RBUTTONDOWN {
                 app_menu(hwnd, h);
             } else if h >= 1 && msg == WM_LBUTTONDOWN {

@@ -311,6 +311,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }));
             }
             if style() == st::Style::W12 {
+                v.push(toggle(t!("W12: монитор ИИ (Claude / AGY / GPT)", "W12: AI usage monitor (Claude / AGY / GPT)", ja: "W12: AI 使用モニター (Claude / AGY / GPT)", pt: "W12: monitor de uso de IA (Claude / AGY / GPT)", zh: "W12：AI 用量监控 (Claude / AGY / GPT)"), crate::w12::ai_shown(), || {
+                    crate::w12::toggle_ai();
+                    relook(true);
+                }));
                 v.push(head(t!("W12: быстрое действие", "W12: quick action", ja: "W12: クイック アクション", pt: "W12: atalho rápido", zh: "W12：快捷操作")));
                 for (k, (n, on)) in crate::w12::quick_items().into_iter().enumerate() {
                     v.push(radio(n, on, move || {
@@ -404,7 +408,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }),
                 toggle(t!("Панель каждого монитора: только его окна", "Each bar shows only its monitor's windows", ja: "各モニターのバーはそのモニターのウィンドウだけ", pt: "Cada barra mostra só as janelas do seu monitor", zh: "每个任务栏只显示本显示器的窗口"), crate::opt(Opt::OwnMonitor) != 0, || flip(Opt::OwnMonitor)),
                 toggle(t!("Alt+Tab показывает окна только своего монитора", "Alt+Tab shows only the windows of its monitor", ja: "Alt+Tab はそのモニターのウィンドウだけを表示", pt: "Alt+Tab mostra só as janelas do próprio monitor", zh: "Alt+Tab 只显示本显示器上的窗口"), st::alttab_per_monitor(), || st::set_alttab_per_monitor(!st::alttab_per_monitor())),
-                toggle(t!("Клик по кнопке с несколькими окнами показывает превью", "Clicking a button with several windows shows previews", ja: "複数ウィンドウのボタンをクリックするとプレビュー", pt: "Clicar num botão com várias janelas mostra miniaturas", zh: "点击多窗口按钮时显示预览"), crate::opt(Opt::ClickPreview) != 0, || flip(Opt::ClickPreview)),
+                toggle(t!("Клик по кнопке с несколькими окнами показывает превью", "Clicking a button with several windows shows previews", ja: "複数ウィンドウのボタンをクリックするとプレビュー", pt: "Clicar num botão com várias janelas mostra miniaturas", zh: "点击多窗口按钮时显示预览"), crate::opt(Opt::NoClickPreview) == 0, || flip(Opt::NoClickPreview)),
                 toggle(t!("PrtSc снимает выбранную область", "PrtSc captures a region", ja: "PrtSc で範囲を切り取る", pt: "PrtSc captura uma região", zh: "PrtSc 截取所选区域"), crate::opt(Opt::PrtScRegion) != 0, || flip(Opt::PrtScRegion)),
                 toggle(t!("Крупные карточки Alt+Tab", "Large Alt+Tab cards", ja: "Alt+Tab のカードを大きく", pt: "Cartões grandes no Alt+Tab", zh: "Alt+Tab 大卡片"), crate::opt(Opt::BigAltTab) != 0, || flip(Opt::BigAltTab)),
                 toggle(t!("Alt+Tab: выбор окна мышью при наведении", "Alt+Tab: hovering picks a window", ja: "Alt+Tab: ポインターを重ねて選択", pt: "Alt+Tab: passar o mouse seleciona", zh: "Alt+Tab：鼠标悬停即选中"), crate::opt(Opt::NoAltHover) == 0, || flip(Opt::NoAltHover)),

@@ -1261,6 +1261,17 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
+/// Screen x for a right-anchored flyout (`Quick`, `Wifi`, `Cal`) of width `w`.
+/// When `anchor_right` is `Some(r)` (W12 floating bar's right capsule edge), aligns the panel's right edge to `r`
+/// while staying within `[margin, sw - w - margin]`. Otherwise aligns to `sw - w - margin`.
+fn right_fly_x(sw: i32, w: i32, margin: i32, anchor_right: Option<i32>) -> i32 {
+    let max_x = (sw - w - margin).max(margin);
+    match anchor_right {
+        Some(r) => (r - w).clamp(margin, max_x),
+        None => max_x,
+    }
+}
+
 pub fn toggle(k: Kind) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
@@ -1308,11 +1319,15 @@ pub fn toggle(k: Kind) {
         }
         let (w, h) = (sc(size(k).0), sc(size(k).1));
         let sw = GetSystemMetrics(SM_CXSCREEN);
+        let anchor_right = w12_bar().then(|| {
+            let (bx, bw) = bar_x_w();
+            bx + w12::right_edge(bw)
+        });
         let x = if vert() { side_x(w) } else { match k {
             Kind::Start if wxp_start() || i18n::style::start_left() || i18n::style::align_left() => sc(8),
             Kind::Start => (sw - w) / 2,
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
-            _ => sw - w - sc(8),
+            _ => right_fly_x(sw, w, sc(8), anchor_right),
         } };
         let class = wide("topbar_fly");
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
@@ -2637,6 +2652,14 @@ mod tests {
         assert_eq!(score("calculator", "xyz"), None);
         assert_eq!(score("calculator", ""), None);
         assert_eq!(score("v", "v"), Some(0)); // one-letter initials do not count, the prefix does
+    }
+
+    #[test]
+    fn right_fly_aligns_to_w12_right_block() {
+        assert_eq!(super::right_fly_x(1920, 360, 8, None), 1552);
+        assert_eq!(super::right_fly_x(1920, 360, 8, Some(1510)), 1150);
+        assert_eq!(super::right_fly_x(1920, 360, 8, Some(1920)), 1552);
+        assert_eq!(super::right_fly_x(400, 360, 8, Some(300)), 8);
     }
 }
 
