@@ -1,6 +1,7 @@
 //! Install logic, shared by the window and the command line so both do exactly the same thing:
 //! process/registry helpers, the embedded payload, and one file per plugin with its install/uninstall pair.
 use crate::*;
+mod calc;
 mod explorer;
 mod journal;
 mod search;
@@ -9,7 +10,7 @@ mod taskmgr;
 mod tools;
 mod topbar;
 mod trial;
-pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*, trial::*};
+pub(crate) use {calc::*, explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*, trial::*};
 
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)

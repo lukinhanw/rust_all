@@ -87,6 +87,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     return 1;
                 }
             }
+            if !EXPLORER_UP.load(Relaxed) && k.vkCode == 0xB7 {
+                if down0 {
+                    PostMessageW(BAR.load(Relaxed) as HWND, CALC_KEY, 0, 0);
+                }
+                return 1;
+            }
             let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
             let win_shift_s = k.vkCode == b'S' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
             if snip_key || win_shift_s {

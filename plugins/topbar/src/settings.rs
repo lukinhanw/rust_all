@@ -11,7 +11,7 @@ const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
 const ROW: i32 = 44;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Side(usize),
     Row(usize),
@@ -101,6 +101,13 @@ fn sections() -> [(&'static str, &'static str, &'static str); 7] {
         ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言")),
         ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留")),
     ]
+}
+
+fn sections_for(st: i18n::style::Style) -> Vec<(usize, &'static str, &'static str, &'static str)> {
+    sections().into_iter().enumerate()
+        .filter(|&(id, _)| !(st == i18n::style::Style::W12 && id == 3))
+        .map(|(id, (g, n, s))| (id, g, n, s))
+        .collect()
 }
 
 pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
@@ -247,7 +254,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v
         }
         2 => {
-            let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
+            let sides: Vec<_> = if style() == st::Style::W12 { vec![Side::Bottom, Side::Top] } else { vec![Side::Bottom, Side::Top, Side::Left, Side::Right] }
+                .into_iter().map(|s| (s, side_name(s).to_string())).collect();
             let delays: Vec<_> = [500u32, 1000, 2000, 5000].into_iter().map(|ms| (ms, tf!("{} с", "{} s", ja: "{} 秒", pt: "{} s", zh: "{} 秒", ms as f32 / 1000.0))).collect();
             let sizes: Vec<_> = (0..3u8).map(|n| (n, size_name(n).to_string())).collect();
             let icons: Vec<_> = [50u8, 60, 70, 80, 90, 100].into_iter().map(|v| (v, pct(v))).collect();
@@ -303,19 +311,31 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }));
             }
             if style() == st::Style::W12 {
-                let quick_opts: Vec<_> = crate::w12::quick_items().into_iter().enumerate().map(|(k, (n, _))| (k, n.to_string())).collect();
                 v.push(head(t!("W12: быстрое действие", "W12: quick action", ja: "W12: クイック アクション", pt: "W12: atalho rápido", zh: "W12：快捷操作")));
-                v.push(choice(t!("Действие", "Action", ja: "アクション", pt: "Ação", zh: "操作"), &quick_opts, crate::w12::quick(), |k| {
-                    crate::w12::set_quick(k);
-                    relook(true);
-                }));
-                v.push(head(t!("W12: системные приложения", "W12: system apps", ja: "W12: システム アプリ", pt: "W12: apps do sistema", zh: "W12：系统应用")));
+                for (k, (n, on)) in crate::w12::quick_items().into_iter().enumerate() {
+                    v.push(radio(n, on, move || {
+                        crate::w12::set_quick(k);
+                        relook(true);
+                    }));
+                }
+                v.push(head(t!("W12: системные и свои приложения", "W12: system & custom apps", ja: "W12: システムとカスタム アプリ", pt: "W12: apps do sistema e atalhos", zh: "W12：系统与自定义应用")));
                 for (k, (n, on)) in crate::w12::sys_items().into_iter().enumerate() {
                     v.push(toggle(&n, on, move || {
                         crate::w12::toggle_sys(k);
                         relook(true);
                     }));
                 }
+                for (ci, n) in crate::w12::custom_items().into_iter().enumerate() {
+                    v.push(toggle(&n, true, move || {
+                        crate::w12::remove_custom(ci);
+                        relook(true);
+                    }).hint(t!("свой", "custom", ja: "カスタム", pt: "personalizado", zh: "自定义")));
+                }
+                v.push(Row::new(t!("Добавить приложение...", "Add an app...", ja: "アプリを追加...", pt: "Adicionar aplicativo...", zh: "添加应用..."), Kind::Action, |_| {
+                    if crate::w12::pick_and_add_custom(WIN.get()) {
+                        relook(true);
+                    }
+                }));
             }
             v
         }
@@ -514,6 +534,8 @@ unsafe fn content_h(h: HWND) -> i32 {
 }
 
 unsafe fn goto(h: HWND, s: usize) {
+    let secs = sections_for(style());
+    let s = if secs.iter().any(|x| x.0 == s) { s } else { 0 };
     if s != SEC.get() {
         (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
     }
@@ -538,9 +560,12 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
 }
 
 unsafe fn key(h: HWND, vk: u16) {
+    let secs = sections_for(style());
+    if !secs.iter().any(|x| x.0 == SEC.get()) {
+        SEC.set(0);
+    }
     let rs = rows(SEC.get());
     let live: Vec<bool> = rs.iter().map(Row::live).collect();
-    let n = sections().len();
     FOCUS.set(FOCUS.get().filter(|&i| i < live.len())); // a deleted template took its row away
     KEYS.set(true);
     match vk {
@@ -549,7 +574,11 @@ unsafe fn key(h: HWND, vk: u16) {
             return;
         }
         VK_TAB => IN_SIDE.set(!IN_SIDE.get()),
-        VK_UP | VK_DOWN if IN_SIDE.get() => goto(h, if vk == VK_UP { SEC.get().saturating_sub(1) } else { (SEC.get() + 1).min(n - 1) }),
+        VK_UP | VK_DOWN if IN_SIDE.get() => {
+            let cur = secs.iter().position(|x| x.0 == SEC.get()).unwrap_or(0);
+            let next = if vk == VK_UP { cur.saturating_sub(1) } else { (cur + 1).min(secs.len() - 1) };
+            goto(h, secs[next].0);
+        }
         VK_RIGHT | VK_RETURN if IN_SIDE.get() => IN_SIDE.set(false),
         VK_UP | VK_DOWN | VK_HOME | VK_END if !IN_SIDE.get() => {
             let to = match vk {
@@ -619,11 +648,14 @@ unsafe fn paint(h: HWND) {
     fill(dc, RECT { left: sc(SIDE_W), right: sc(SIDE_W) + 1, ..cr }, line, 0);
 
     // the section list
-    let secs = sections();
-    for (i, (glyph, name, _)) in secs.iter().enumerate() {
-        let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
-        let sel = i == SEC.get();
-        if sel || hov == Some(Hit::Side(i)) {
+    let secs = sections_for(style());
+    if !secs.iter().any(|x| x.0 == SEC.get()) {
+        SEC.set(0);
+    }
+    for (row_i, &(sec_id, glyph, name, _)) in secs.iter().enumerate() {
+        let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * row_i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (row_i as i32 + 1) - 2) };
+        let sel = sec_id == SEC.get();
+        if sel || hov == Some(Hit::Side(sec_id)) {
             fill(dc, r, if sel { line } else { mix(side, p.text, 0.05) }, rr(16));
         }
         if sel {
@@ -636,12 +668,12 @@ unsafe fn paint(h: HWND) {
         text(dc, glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, if sel { p.accent } else { p.dim }, DT_CENTER);
         SelectObject(dc, f_body);
         text(dc, name, RECT { left: r.left + sc(46), ..r }, if sel { p.text } else { mix(p.dim, p.text, 0.5) }, DT_LEFT);
-        hits.push((r, Hit::Side(i)));
+        hits.push((r, Hit::Side(sec_id)));
     }
 
     // the chosen section
     let (cl, crt) = (sc(SIDE_W + 28), cw - sc(28));
-    let (_, name, sub) = secs[SEC.get().min(secs.len() - 1)];
+    let (_, _, name, sub) = secs.iter().find(|x| x.0 == SEC.get()).copied().unwrap_or(secs[0]);
     SelectObject(dc, f_title);
     text(dc, name, RECT { left: cl, top: sc(14), right: crt, bottom: sc(48) }, p.text, DT_LEFT);
     SelectObject(dc, f_small);
@@ -695,6 +727,7 @@ unsafe fn paint(h: HWND) {
             lx += sc(30);
         }
         let mut label_c = p.text;
+        hits.push((rc, Hit::Row(i)));
         match &r.kind {
             Kind::Radio(on) => {
                 let d = sc(9);
@@ -749,7 +782,6 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
-        hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
@@ -862,5 +894,21 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn chip_wins_over_its_parent_row_in_hit_test() {
+        let row = RECT { left: 20, top: 100, right: 500, bottom: 144 };
+        let chip = RECT { left: 320, top: 108, right: 380, bottom: 136 };
+        HITS.set(vec![(row, Hit::Row(2)), (chip, Hit::Chip(2, 1))]);
+        assert_eq!(unsafe { hit(350, 120) }, Some(Hit::Chip(2, 1)));
+        assert_eq!(unsafe { hit(50, 120) }, Some(Hit::Row(2)));
+        HITS.set(Vec::new());
+    }
+
+    #[test]
+    fn w12_hides_buttons_section() {
+        assert!(!sections_for(i18n::style::Style::W12).iter().any(|s| s.0 == 3));
+        assert!(sections_for(i18n::style::Style::Normal).iter().any(|s| s.0 == 3));
     }
 }

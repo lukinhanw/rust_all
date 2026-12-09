@@ -200,6 +200,7 @@ const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space wi
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const CLIPHIST: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (the clipboard history)
+const CALC_KEY: u32 = WM_APP + 23; // posted by the keyboard hook: Calculator media key without Explorer
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
 
@@ -4164,7 +4165,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         GEAR => bar_settings(),
         w12::QUICK if left => w12::run_quick(),
         w12::QUICK => w12::quick_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
-        k if (w12::SYS0..w12::SYS0 + 16).contains(&k) => {
+        k if (w12::SYS0..w12::SYS0 + 64).contains(&k) => {
             if left {
                 w12::open_sys((k - w12::SYS0) as usize);
             } else if !mid {
@@ -4417,6 +4418,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP if wp == 2 => clip_notice(hwnd),
         SNIP => clip::start(),
         CLIPHIST => cliphist::show(),
+        CALC_KEY => w12::open_calc(),
         roundmax::ROUND_MAX => roundmax::later(wp as HWND),
         w12_corners::CORNER_SYNC => w12_corners::sync(hwnd),
         VOLKEY => {

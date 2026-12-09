@@ -133,17 +133,96 @@ def package(c, col):
     paint(c, mask(union(poly_line([(512, 262), (512, 590)], 68), poly_line([(372, 462), (512, 602), (652, 462)], 68))), col)
 
 
+def render_calc():
+    t = Image.new("RGBA", (M, M), (0, 0, 0, 0))
+    box = (116, 56, 908, 960)
+    shape = mask(rr(box, 156))
+
+    # soft drop shadow
+    sh = Image.new("RGBA", (M, M), (0, 0, 0, 0))
+    sh.paste((10, 20, 45, 110), (0, 24), shape.filter(ImageFilter.GaussianBlur(26)))
+    t = Image.alpha_composite(t, sh)
+
+    # outer subtle stroke + frosted metallic body
+    outer_rim = ImageChops.subtract(shape, mask(rr((box[0] + 6, box[1] + 6, box[2] - 6, box[3] - 6), 150)))
+    body = gradient((246, 249, 255), (206, 216, 232)).convert("RGBA")
+    body.putalpha(shape)
+    t = Image.alpha_composite(t, body)
+
+    stroke_img = Image.new("RGBA", (M, M), (148, 162, 186, 200))
+    stroke_img.putalpha(outer_rim)
+    t = Image.alpha_composite(t, stroke_img)
+
+    # dark glass display screen
+    disp_box = (184, 128, 840, 336)
+    disp_mask = mask(rr(disp_box, 58))
+    disp = gradient((40, 50, 72), (22, 28, 44)).convert("RGBA")
+    disp.putalpha(disp_mask)
+    t = Image.alpha_composite(t, disp)
+
+    # cyan/white readout pill inside display
+    pill_mask = mask(rr((580, 212, 784, 260), 24))
+    pill = gradient((185, 236, 255), (140, 215, 255)).convert("RGBA")
+    pill.putalpha(pill_mask)
+    t = Image.alpha_composite(t, pill)
+
+    # 2x2 tactile key grid
+    keys = [
+        ((184, 396, 490, 622), False),
+        ((534, 396, 840, 622), False),
+        ((184, 666, 490, 892), False),
+        ((534, 666, 840, 892), True),
+    ]
+    for kbox, accent in keys:
+        kmask = mask(rr(kbox, 68))
+        ksh = Image.new("RGBA", (M, M), (0, 0, 0, 0))
+        ksh.paste((15, 30, 70, 55 if accent else 32), (0, 10), kmask.filter(ImageFilter.GaussianBlur(10)))
+        t = Image.alpha_composite(t, ksh)
+        if accent:
+            kbody = gradient((62, 168, 255), (14, 102, 224)).convert("RGBA")
+        else:
+            kbody = gradient((255, 255, 255), (236, 241, 249)).convert("RGBA")
+        kbody.putalpha(kmask)
+        t = Image.alpha_composite(t, kbody)
+
+    # crisp symbols (+, -, x, =)
+    ink_dark = (42, 52, 72)
+    ink_white = (255, 255, 255)
+    sym_layer = Image.new("RGBA", (M, M), (0, 0, 0, 0))
+
+    # '+' centered at (337, 509)
+    plus_m = mask(union(poly_line([(281, 509), (393, 509)], 36), poly_line([(337, 453), (337, 565)], 36)))
+    paint(sym_layer, plus_m, ink_dark, 0.0)
+
+    # '-' centered at (687, 509)
+    minus_m = mask(poly_line([(631, 509), (743, 509)], 36))
+    paint(sym_layer, minus_m, ink_dark, 0.0)
+
+    # 'x' centered at (337, 779)
+    mul_m = mask(union(poly_line([(295, 737), (379, 821)], 36), poly_line([(379, 737), (295, 821)], 36)))
+    paint(sym_layer, mul_m, ink_dark, 0.0)
+
+    # '=' centered at (687, 779)
+    eq_m = mask(union(poly_line([(631, 751), (743, 751)], 36), poly_line([(631, 807), (743, 807)], 36)))
+    paint(sym_layer, eq_m, ink_white, 0.0)
+
+    return Image.alpha_composite(t, sym_layer)
+
+
 APPS = {
     "plugins/rust-explorer": (folder, (10, 132, 255)),
     "plugins/rust-settings": (gear, (174, 180, 194)),
     "plugins/topbar": (bar, (124, 134, 255)),
     "plugins/wiztree": (treemap, (255, 159, 10)),
     "plugins/photoview": (picture, (191, 90, 242)),
+    "plugins/rust-calc": (None, None),
     ".": (package, (48, 209, 88)),
 }
 
 
 def render(glyph, col):
+    if glyph is None:
+        return render_calc()
     base, _ = tile()
     layer = Image.new("RGBA", (M, M), (0, 0, 0, 0))
     glyph(layer, col)

@@ -149,6 +149,16 @@ const PLUGINS: &[Plugin] = &[
         glyph: "\u{E713}", // settings
     },
     Plugin {
+        name: "rust-calc",
+        desc: Tr("Калькулятор на Rust вместо стандартного: обычный и научный режимы, история и память. Запуск calc.exe открывает его.", "Calculator in Rust instead of the stock one: standard and scientific modes, history and memory. Any launch of calc.exe opens it.", "Rust 製の電卓。標準・関数電卓モード、履歴、メモリに対応し、calc.exe の起動でこちらが開きます。", "Calculadora em Rust no lugar da padrão: modos padrão e científica, histórico e memória. Qualquer execução do calc.exe a abre.", "用 Rust 写的计算器，取代系统自带计算器：标准和科学模式、历史记录和内存。启动 calc.exe 都会打开它。"),
+        warn: Tr("Стандартный Калькулятор будет ЗАМЕНЁН: любой запуск calc.exe откроет rust-calc.", "The stock Calculator will be REPLACED: any launch of calc.exe opens rust-calc.", "標準の電卓が置き換えられます: calc.exe を起動すると rust-calc が開きます。", "A Calculadora padrão será SUBSTITUÍDA: qualquer execução do calc.exe abre o rust-calc.", "系统自带的计算器将被替换：任何启动 calc.exe 的操作都会打开 rust-calc。"),
+        installed: calc_installed,
+        actions: Some((calc_install, calc_uninstall)),
+        settings: false,
+        bulk: true,
+        glyph: "\u{E8EF}", // calculator
+    },
+    Plugin {
         name: "rust-explorer-app",
         desc: Tr("Только файловый менеджер rust-explorer: ярлык «WinRust Explorer» в меню Пуск рядом с обычной панелью задач Windows. Проводник не заменяется, topbar не нужен.", "Just the rust-explorer file manager: a 'WinRust Explorer' Start menu shortcut next to the regular Windows taskbar. Explorer is not replaced, topbar is not needed.", "ファイル マネージャー rust-explorer のみ: 通常の Windows タスク バーと一緒に使える「WinRust Explorer」のスタート メニュー ショートカットです。エクスプローラーは置き換えず、topbar も不要です。", "Só o gerenciador de arquivos rust-explorer: um atalho 'WinRust Explorer' no menu Iniciar, ao lado da barra de tarefas normal do Windows. O Explorer não é substituído e o topbar não é necessário.", "仅安装 rust-explorer 文件管理器：在开始菜单中添加「WinRust Explorer」快捷方式，与常规 Windows 任务栏一起使用。不替换资源管理器，也不需要 topbar。"),
         warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.", "Nothing in the system changes: a file in Program Files and a Start menu shortcut.", "システムは何も変更しません: Program Files のファイルとスタート メニューのショートカットだけです。", "Nada no sistema muda: um arquivo em Arquivos de Programas e um atalho no menu Iniciar.", "不更改任何系统设置：仅在 Program Files 中放置文件并添加开始菜单快捷方式。"),
