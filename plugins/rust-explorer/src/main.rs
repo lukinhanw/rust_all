@@ -1238,12 +1238,16 @@ fn label(dir: &PathBuf) -> String {
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
-    if sh::is_portable(dir) {
+    rows_of_inner(dir, desk())
+}
+
+fn rows_of_inner(dir: &PathBuf, desktop: bool) -> Option<Vec<Row>> {
+    if !desktop && sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
         return Some(rows);
     }
-    if !desk() {
+    if !desktop {
         if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
             let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).ok()?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false }).collect();
             sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -1252,19 +1256,18 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
         }
     }
     let mut dirs = vec![dir.clone()];
-    if desk() { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
+    if desktop { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
     // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
-    let mut rows = if desk() { vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }] } else { vec![] };
+    let mut rows = if desktop { vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }] } else { vec![] };
     for (n, d) in dirs.iter().enumerate() {
         let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
         for e in rd.flatten() {
             let m = e.metadata().ok();
-            if (desk() || !SHOW_HIDDEN.load(Relaxed)) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) { continue; } // FILE_ATTRIBUTE_HIDDEN
+            if (desktop || !SHOW_HIDDEN.load(Relaxed)) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) { continue; } // FILE_ATTRIBUTE_HIDDEN
             let name = if n == 0 { e.file_name().to_string_lossy().into_owned() } else { e.path().to_string_lossy().into_owned() };
             rows.push(row(name, m.as_ref()));
         }
     }
-    if desk() { rows.push(Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -1, hdr: false }); }
     sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
     add_headers(&mut rows);
     Some(rows)
@@ -3679,6 +3682,16 @@ mod tests {
         assert_eq!(date_text(0), "");
         let t = date_text(132_000_000_000_000_000); // some day in 2019, local time zone
         assert!(t.len() == 16 && t.starts_with("20"), "{t}");
+    }
+
+    #[test]
+    fn desktop_rows_has_single_recycle_bin() {
+        let d = std::env::temp_dir().join(format!("rx-desk-bin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("Sample.txt"), "x").unwrap();
+        let rows = rows_of_inner(&d, true).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(rows.iter().filter(|r| r.name == super::BIN).count(), 1);
     }
 }
 
