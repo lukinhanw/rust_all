@@ -3489,6 +3489,10 @@ unsafe fn open(path: &[u16]) {
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
     if let Some(id) = aumid {
+        if let Some(calc) = w12::calc_instead_of(&id) {
+            winrust_common::launch::program(&calc);
+            return;
+        }
         // on a thread of its own: activation can hang ~15 s and then fail (UWP apps such as Calculator open only while
         // Explorer is the shell), and this thread also runs the keyboard hook, so every key in the system would wait with it
         thread::spawn(move || unsafe {

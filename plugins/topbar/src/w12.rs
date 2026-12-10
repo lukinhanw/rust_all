@@ -240,7 +240,15 @@ pub(crate) fn is_explorer(exe: &str) -> bool {
 /// Icon of system/custom app `k` at `px`, and what opens it; null when the app is not on this PC (cached).
 unsafe fn sys_icon(k: usize, px: i32) -> (HICON, String) {
     if let Some((h, c)) = ICONS.with_borrow(|m| m.get(&(0, k, px)).cloned()) {
-        return (h as HICON, c);
+        // Calculator: WinRust Calculator may have been installed or removed since the bar started; a stale entry kept
+        // opening the Store Calculator until the bar restarted
+        let stale = k == 3 && match program_files(RUST_CALC) {
+            Some(e) => !e.eq_ignore_ascii_case(&c),
+            None => is_rust_calc(&c),
+        };
+        if !stale {
+            return (h as HICON, c);
+        }
     }
     let found = if k >= KNOWN.len() {
         match cfg().custom.get(k - KNOWN.len()) {
@@ -259,7 +267,7 @@ unsafe fn sys_icon(k: usize, px: i32) -> (HICON, String) {
         let ic = if ic.is_null() { program_files(r"rust-settings\rust-settings.exe").map_or(null_mut(), |e| item_icon(&e, px)) } else { ic };
         (ic, "ms-settings:".to_string())
     } else if k == 3 {
-        if let Some(e) = program_files(r"rust-calc\rust-calc.exe") {
+        if let Some(e) = program_files(RUST_CALC) {
             (item_icon(&e, px), e)
         } else {
             let id = format!(r"shell:AppsFolder\{}", a.aumid);
@@ -345,8 +353,25 @@ pub(crate) unsafe fn open_sys(k: usize) {
 
 /// Opens WinRust Calculator if installed, else falls back to system calc.exe.
 pub(crate) unsafe fn open_calc() {
-    let cmd = program_files(r"rust-calc\rust-calc.exe").unwrap_or_else(|| expand_env(r"%windir%\System32\calc.exe"));
+    let cmd = program_files(RUST_CALC).unwrap_or_else(|| expand_env(r"%windir%\System32\calc.exe"));
     open(&wide(&cmd));
+}
+
+const RUST_CALC: &str = r"rust-calc\rust-calc.exe";
+
+fn is_rust_calc(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(r"\rust-calc.exe")
+}
+
+/// The Store Calculator's app id (any version of its package family).
+fn is_store_calc(aumid: &str) -> bool {
+    aumid.to_ascii_lowercase().starts_with("microsoft.windowscalculator_8wekyb3d8bbwe!")
+}
+
+/// WinRust Calculator, when it is installed, for a Store app id that is the Windows Calculator. The installer redirects
+/// calc.exe (IFEO), but a Store app started by its app id (a pin, Start, search, recent apps) skips that redirect.
+pub(crate) fn calc_instead_of(aumid: &str) -> Option<String> {
+    if is_store_calc(aumid) { program_files(RUST_CALC) } else { None }
 }
 
 /// Right click on the quick action: pick another one.
@@ -937,6 +962,16 @@ mod tests {
             parse_cfg("quick=1\napps=0\ncustom=C:\\Apps\\Foo.exe\ncustom=c:\\apps\\foo.exe\ncustom=  \ncustom=D:\\Bar.lnk"),
             Cfg { quick: 1, apps: 1, custom: vec!["C:\\Apps\\Foo.exe".into(), "D:\\Bar.lnk".into()], ai: true }
         );
+    }
+
+    #[test]
+    fn store_calculator_ids_are_recognised() {
+        assert!(is_store_calc("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(is_store_calc("microsoft.windowscalculator_8wekyb3d8bbwe!app"));
+        assert!(!is_store_calc("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+        assert!(!is_store_calc("Microsoft.WindowsCalculatorPlus_x!App"));
+        assert!(is_rust_calc(r"C:\Program Files\rust-calc\rust-calc.exe"));
+        assert!(!is_rust_calc(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
     }
 
     #[test]
