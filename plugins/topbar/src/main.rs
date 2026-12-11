@@ -202,6 +202,7 @@ const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const CLIPHIST: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (the clipboard history)
 const CALC_KEY: u32 = WM_APP + 23; // posted by the keyboard hook: Calculator media key without Explorer
+const WIN_ACT: u32 = WM_APP + 24; // posted by the keyboard hook: Win+E/I/L/P/Tab/Arrows
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
 
@@ -727,7 +728,7 @@ unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
         let mut v: Vec<HWND> = Vec::new();
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
+        collect_windows(&mut v);
         MRU.with_borrow(|m| mru_sort(&mut v, m)); // the active window first, then the one used before it
         // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
         let mut mon = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
@@ -1320,6 +1321,29 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     1
 }
 
+/// Enumerates task-eligible top-level windows in Z-order.
+/// Walks the desktop's child chain (`GetWindow`) first so windows omitted by `EnumWindows`
+/// (e.g. some game clients / window bands) are still discovered in Z-order, then supplements
+/// with `EnumWindows` for completeness.
+unsafe fn collect_windows(out: &mut Vec<HWND>) {
+    let mut h = GetWindow(GetDesktopWindow(), GW_CHILD);
+    let mut guard = 0usize;
+    while !h.is_null() && guard < 4096 {
+        guard += 1;
+        if !out.contains(&h) {
+            collect(h, out as *mut Vec<HWND> as LPARAM);
+        }
+        h = GetWindow(h, GW_HWNDNEXT);
+    }
+    let mut extra: Vec<HWND> = Vec::new();
+    EnumWindows(Some(collect), &mut extra as *mut _ as LPARAM);
+    for w in extra {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+}
+
 /// "%windir%\explorer.exe" -> "C:\Windows\explorer.exe" (unknown variables stay as they are).
 /// A Run-box command ("cmd", "%appdata%", "control") as a real path the shell can draw an icon for: environment
 /// variables expanded, a bare name looked up on PATH like Win+R does. Anything else comes back as it was.
@@ -1756,7 +1780,7 @@ thread_local! {
 
 fn refresh_buttons() {
     let mut wins: Vec<HWND> = Vec::new();
-    unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
+    unsafe { collect_windows(&mut wins) };
     let mut raw_slots: Vec<(SlotId, Btn)> = PINS.with_borrow(|pins| {
         pins.iter()
             .enumerate()
@@ -3412,6 +3436,9 @@ unsafe fn win_release(vk: u16) -> bool {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        if vk != 0xE8 {
+            i.Anonymous.ki.wScan = MapVirtualKeyW(vk as u32, 0) as u16;
+        }
         i.Anonymous.ki.dwFlags = flags;
         i
     };
@@ -4041,7 +4068,7 @@ unsafe fn magnet_window(w: HWND, r: RECT) {
     let (mut xs, mut ys) = (vec![a.left, a.right], vec![a.top, a.bottom]);
     // the other windows' edges: only those beside this one (overlapping along the other axis), so a far window does not pull
     let mut v: Vec<HWND> = Vec::new();
-    EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
+    collect_windows(&mut v);
     for o in v.into_iter().filter(|&o| o != w && IsIconic(o) == 0 && IsZoomed(o) == 0) {
         let f = frame(o);
         if f.top < r.bottom && f.bottom > r.top {
@@ -4076,6 +4103,49 @@ unsafe fn win_num(n: usize) {
         ShowWindow(w, SW_MINIMIZE);
     } else {
         bring(w);
+    }
+}
+
+/// Win+E/I/L/P/Arrows/Tab handled directly when hardware Win is swallowed by `kb_hook`.
+unsafe fn win_act(act: usize) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    let fg = GetForegroundWindow();
+    let usable = !fg.is_null() && fg != BAR.load(Relaxed) as HWND;
+    match act {
+        0 => open(&wide(&w12::explorer_cmd())),
+        1 => {
+            let cmd = w12::program_files(r"rust-settings\rust-settings.exe").unwrap_or_else(|| "ms-settings:".into());
+            open(&wide(&cmd));
+        }
+        2 => {
+            LockWorkStation();
+        }
+        3 => open(&wide("DisplaySwitch.exe")),
+        4 | 5 if usable => appmenu::half(fg, act == 4),
+        6 if usable => {
+            ShowWindow(fg, if IsIconic(fg) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+        7 if usable => {
+            if IsZoomed(fg) != 0 || roundmax::zoomed(fg) {
+                PostMessageW(fg, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            } else {
+                note_minimize(fg);
+                ShowWindow(fg, SW_MINIMIZE);
+            }
+        }
+        8 => {
+            if IsWindowVisible(SWWND.get()) != 0 {
+                SWITCHING.store(false, Relaxed);
+                alt_done(true);
+            } else {
+                SWITCHING.store(true, Relaxed);
+                alt_tab(false);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4404,10 +4474,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WIN_START => {
             menubar::set_from_top(false); // Start opens over the dock
             fly::toggle(fly::Kind::Start);
+            run::unstuck_win(); // clear any Win key still stuck if the prior foreground app dropped SendInput
         }
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
+        WIN_ACT => win_act(wp),
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
         ALT_UP if wp == 2 => alt_close(),

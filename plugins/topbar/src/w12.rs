@@ -213,7 +213,7 @@ pub(crate) fn sys_items() -> Vec<(String, bool)> {
 
 // ---------- what to open, and icons ----------
 
-fn program_files(sub: &str) -> Option<String> {
+pub(crate) fn program_files(sub: &str) -> Option<String> {
     std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(sub)).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 

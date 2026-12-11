@@ -230,7 +230,16 @@ unsafe fn any_maximized_on_primary() -> bool {
         self_pid: std::process::id(),
         desktop: GetDesktopWindow(),
     };
-    EnumWindows(Some(each), &mut ctx as *mut _ as isize);
+    let mut h = GetWindow(ctx.desktop, GW_CHILD);
+    let mut guard = 0usize;
+    while !h.is_null() && !ctx.found && guard < 4096 {
+        guard += 1;
+        each(h, &mut ctx as *mut _ as isize);
+        h = GetWindow(h, GW_HWNDNEXT);
+    }
+    if !ctx.found {
+        EnumWindows(Some(each), &mut ctx as *mut _ as isize);
+    }
     ctx.found
 }
 

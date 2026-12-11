@@ -304,7 +304,7 @@ unsafe fn window_menu(w: HWND, cx: i32) {
 }
 
 /// Puts `w` on the left or right half of its monitor's work area.
-unsafe fn half(w: HWND, left: bool) {
+pub(crate) unsafe fn half(w: HWND, left: bool) {
     if IsZoomed(w) != 0 {
         ShowWindow(w, SW_RESTORE);
     }
