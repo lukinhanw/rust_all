@@ -34,7 +34,7 @@ pub(crate) fn on() -> bool {
     ON.load(Relaxed) == 1
 }
 
-/// Active only when turned on and the selected theme is the floating dock.
+/// Active only for the dock style when turned on.
 pub(crate) fn active() -> bool {
     active_for(winrust_common::style::style(), on())
 }
@@ -61,6 +61,35 @@ thread_local! {
     static ZOOMS: RefCell<HashMap<usize, (RECT, RECT)>> = RefCell::new(HashMap::new());
     // the event thread: windows already seen maximized (one message per maximize, not per move)
     static SEEN: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+unsafe fn notify_bar() {
+    let bar = crate::BAR.load(Relaxed) as HWND;
+    if !bar.is_null() {
+        crate::fs_update(bar);
+    }
+}
+
+pub(crate) unsafe fn forget(w: HWND) {
+    if ZOOMS.with_borrow_mut(|z| z.remove(&(w as usize))).is_some() {
+        notify_bar();
+    }
+}
+
+pub(crate) unsafe fn unzoom(w: HWND) -> bool {
+    let Some((old, _)) = ZOOMS.with_borrow_mut(|z| z.remove(&(w as usize))) else {
+        return false;
+    };
+    let mut p: WINDOWPLACEMENT = zeroed();
+    p.length = size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(w, &mut p) != 0 {
+        p.flags = 0;
+        p.showCmd = SW_SHOWNORMAL as u32;
+        p.rcNormalPosition = old;
+        SetWindowPlacement(w, &p);
+    }
+    notify_bar();
+    true
 }
 
 /// Is `w` one of the windows we zoomed (still at that size)? The dock treats it like a maximized one.
@@ -162,6 +191,7 @@ unsafe fn restore_all() {
         }
         SetWindowPlacement(w, &p);
     }
+    notify_bar();
 }
 
 /// The windows maximized already (the bar starts, the setting is turned on).
@@ -169,13 +199,13 @@ pub(crate) unsafe fn all_now() {
     if !active() {
         return;
     }
-    unsafe extern "system" fn each(w: HWND, _: LPARAM) -> windows_sys::core::BOOL {
+    let mut wins = Vec::new();
+    crate::collect_windows(&mut wins);
+    for w in wins {
         if IsZoomed(w) != 0 && IsWindowVisible(w) != 0 {
             zoom(w);
         }
-        1
     }
-    EnumWindows(Some(each), 0);
 }
 
 fn same(a: RECT, b: RECT) -> bool {
@@ -211,6 +241,7 @@ pub(crate) unsafe fn zoom(w: HWND) {
         p.showCmd = SW_SHOWNORMAL as u32;
         p.rcNormalPosition = old;
         SetWindowPlacement(w, &p);
+        notify_bar();
         return;
     }
     let mut mi: MONITORINFO = zeroed();
@@ -223,14 +254,14 @@ pub(crate) unsafe fn zoom(w: HWND) {
     let a = RECT { left: w0.left + g, top: w0.top + g, right: w0.right - g, bottom: w0.bottom };
     let (aw, ah) = (a.right - a.left, a.bottom - a.top);
     // a real restore (dropping WS_MAXIMIZE by hand left user32 thinking it was still maximized: maximizing it again did
-    // nothing), straight to the work area. Placement rectangles are in workspace coordinates: off by the primary work area.
+    // nothing), straight to the target area. Placement rectangles are in workspace coordinates: off by the primary work area.
     let mut pw: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut pw as *mut _ as *mut _, 0);
     p.flags = 0;
     p.showCmd = SW_SHOWNORMAL as u32;
     p.rcNormalPosition = RECT { left: a.left - pw.left, top: a.top - pw.top, right: a.right - pw.left, bottom: a.bottom - pw.top };
     SetWindowPlacement(w, &p);
-    // the visible frame on the work area: the window grows by its invisible resize borders
+    // the visible frame on the target area: the window grows by its invisible resize borders
     let (mut r, f) = (zeroed::<RECT>(), crate::frame(w));
     GetWindowRect(w, &mut r);
     let (l, t, rr, b) = (f.left - r.left, f.top - r.top, r.right - f.right, r.bottom - f.bottom);
@@ -238,6 +269,7 @@ pub(crate) unsafe fn zoom(w: HWND) {
     if GetWindowPlacement(w, &mut p) != 0 {
         ZOOMS.with_borrow_mut(|z| z.insert(w as usize, (before, p.rcNormalPosition)));
     }
+    notify_bar();
 }
 
 #[cfg(test)]

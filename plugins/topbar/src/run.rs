@@ -2,6 +2,7 @@
 use super::*;
 
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static SIZE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 
 /// The Win keys Windows still holds down although their release already went by.
@@ -115,6 +116,17 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 } else if held(VK_CONTROL) && held(VK_MENU) && !held(VK_SHIFT) && !win {
                     if !TILE_KEY_DOWN.swap(true, Relaxed) {
                         PostMessageW(BAR.load(Relaxed) as HWND, TILE_WINDOWS, 0, 0);
+                    }
+                    return 1;
+                }
+            }
+            // Ctrl+Alt+S opens the window size presets menu for the active window, once per key press.
+            if k.vkCode == b'S' as u32 {
+                if !down0 {
+                    if SIZE_KEY_DOWN.swap(false, Relaxed) { return 1; }
+                } else if held(VK_CONTROL) && held(VK_MENU) && !held(VK_SHIFT) && !win {
+                    if !SIZE_KEY_DOWN.swap(true, Relaxed) {
+                        PostMessageW(BAR.load(Relaxed) as HWND, WIN_SIZE, 0, 0);
                     }
                     return 1;
                 }

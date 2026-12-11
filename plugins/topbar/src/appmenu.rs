@@ -17,7 +17,7 @@ pub enum Title {
 }
 
 /// The sizes the Size menu offers (logical px, scaled like the rest of the screen), centred in the work area.
-const SIZES: [(i32, i32); 6] = [(800, 600), (1024, 768), (1280, 800), (1440, 900), (1600, 1000), (1920, 1080)];
+const SIZES: [(i32, i32); 8] = [(800, 600), (1024, 768), (1280, 720), (1280, 800), (1440, 900), (1600, 900), (1600, 1000), (1920, 1080)];
 
 thread_local! {
     static UIA: RefCell<HashMap<isize, (u64, Vec<String>)>> = RefCell::new(HashMap::new()); // window -> (when read, menu names)
@@ -69,20 +69,59 @@ pub unsafe fn titles(w: HWND, mb: HWND) -> Vec<(String, Title)> {
 /// The Size menu: a few ready sizes, the window centred in its monitor's work area at the one picked (the current one
 /// ticked).
 unsafe fn size_menu(w: HWND, cx: i32) {
+    open_size_menu(w, cx, false);
+}
+
+/// Opens the window size presets menu for `w`, centered at screen x `cx`.
+pub(crate) unsafe fn open_size_menu(w: HWND, cx: i32, with_head: bool) {
     let f = crate::frame(w);
     let (fw, fh) = (f.right - f.left, f.bottom - f.top);
+    let zoomed = IsZoomed(w) != 0 || roundmax::zoomed(w);
     let roomy = |&(sw, sh): &(i32, i32)| (sc(sw), sc(sh));
-    let items = SIZES
+    let mut items: Vec<fly::MItem> = SIZES
         .iter()
         .map(|s| {
             let (pw, ph) = roomy(s);
-            fly::MItem::new(format!("{} × {}", s.0, s.1)).on(IsZoomed(w) == 0 && (pw - fw).abs() <= 2 && (ph - fh).abs() <= 2)
+            fly::MItem::new(format!("{} × {}", s.0, s.1)).on(!zoomed && (pw - fw).abs() <= 2 && (ph - fh).abs() <= 2)
         })
         .collect();
-    fly::menu(cx, None, items, move |i| unsafe {
+    let n_sizes = SIZES.len();
+    items.push(fly::MItem::new(t!("По центру (80%)", "Center (80%)", ja: "中央 (80%)", pt: "Centralizar (80%)", zh: "居中 (80%)")).sep());
+    items.push(fly::MItem::new(t!("Слева на половине экрана", "Left half of the screen", ja: "画面の左半分", pt: "Metade esquerda da tela", zh: "屏幕左半部分")));
+    items.push(fly::MItem::new(t!("Справа на половине экрана", "Right half of the screen", ja: "画面の右半分", pt: "Metade direita da tela", zh: "屏幕右半部分")));
+    items.push(fly::MItem::new(if zoomed { t!("Восстановить", "Restore", ja: "元に戻す", pt: "Restaurar", zh: "还原") } else { t!("Развернуть", "Maximize", ja: "最大化", pt: "Maximizar", zh: "最大化") }));
+
+    let head = with_head.then(|| {
+        let mut b = [0u16; 128];
+        let n = GetWindowTextW(w, b.as_mut_ptr(), 128).max(0) as usize;
+        let title = String::from_utf16_lossy(&b[..n]);
+        (icon_of(w), "", t!("Размер окна", "Window size", ja: "ウィンドウ サイズ", pt: "Tamanho da janela", zh: "窗口大小").to_string(), title)
+    });
+    fly::menu(cx, head, items, move |i| unsafe {
         if let Some(s) = SIZES.get(i) {
             let (pw, ph) = roomy(s);
             resize_centred(w, pw, ph);
+        } else {
+            match i - n_sizes {
+                0 => {
+                    let mut mi: MONITORINFO = zeroed();
+                    mi.cbSize = size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+                        let a = mi.rcWork;
+                        resize_centred(w, (a.right - a.left) * 80 / 100, (a.bottom - a.top) * 85 / 100);
+                    }
+                }
+                1 => half(w, true),
+                2 => half(w, false),
+                3 => {
+                    if roundmax::zoomed(w) {
+                        roundmax::unzoom(w);
+                    } else {
+                        PostMessageW(w, WM_SYSCOMMAND, if IsZoomed(w) != 0 { SC_RESTORE } else { SC_MAXIMIZE } as usize, 0);
+                    }
+                }
+                _ => {}
+            }
         }
     });
 }
@@ -90,6 +129,7 @@ unsafe fn size_menu(w: HWND, cx: i32) {
 /// Puts `w` (restored first if maximized) at a visible size of `pw` x `ph` px, centred in its monitor's work area and
 /// never larger than it.
 unsafe fn resize_centred(w: HWND, pw: i32, ph: i32) {
+    roundmax::forget(w);
     if IsZoomed(w) != 0 || IsIconic(w) != 0 {
         ShowWindow(w, SW_RESTORE);
     }
@@ -305,6 +345,7 @@ unsafe fn window_menu(w: HWND, cx: i32) {
 
 /// Puts `w` on the left or right half of its monitor's work area.
 pub(crate) unsafe fn half(w: HWND, left: bool) {
+    roundmax::forget(w);
     if IsZoomed(w) != 0 {
         ShowWindow(w, SW_RESTORE);
     }

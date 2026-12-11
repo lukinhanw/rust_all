@@ -106,6 +106,47 @@ fn wxp_bar() -> bool {
 fn w12_bar() -> bool {
     style() == Style::W12 && !vert()
 }
+/// W12 optional mode: leave the full screen to maximized windows and auto-hide the bar while one is in front.
+pub(crate) fn w12_max_hide() -> bool {
+    w12_bar() && opt(Opt::W12MaxFull) != 0
+}
+fn bar_strip(autohide: bool, w12_hide: bool, h: i32, gap: i32) -> i32 {
+    if autohide || w12_hide { 0 } else { h + 2 * gap }
+}
+fn bar_should_hide(fullscreen: bool, autohide: bool, w12_hide: bool, desk_hide: bool) -> bool {
+    fullscreen || ((autohide || w12_hide) && desk_hide)
+}
+fn w12_skip_fg_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "#32768"
+            | "#32770"
+            | "MultitaskingViewFrame"
+            | "TaskListThumbnailWnd"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "WinRustBarSettings"
+            | "WinRustClip"
+            | "topbar"
+    )
+}
+fn w12_should_minimize_behind(
+    w12_hide: bool,
+    fg_ok: bool,
+    fg_zoomed: bool,
+    fg_primary: bool,
+    cand_zoomed: bool,
+    cand_primary: bool,
+    cand_owns_fg: bool,
+) -> bool {
+    w12_hide && fg_ok && !fg_zoomed && fg_primary && cand_zoomed && cand_primary && !cand_owns_fg
+}
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
     if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
@@ -203,6 +244,7 @@ const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (w
 const CLIPHIST: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (the clipboard history)
 const CALC_KEY: u32 = WM_APP + 23; // posted by the keyboard hook: Calculator media key without Explorer
 const WIN_ACT: u32 = WM_APP + 24; // posted by the keyboard hook: Win+E/I/L/P/Tab/Arrows
+const WIN_SIZE: u32 = WM_APP + 25; // posted by the keyboard hook: Ctrl+Alt+S (window size presets)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
 
@@ -247,8 +289,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, NoClickPreview, OwnMonitor, PrtScRegion }
-pub(crate) const OPTS: [(Opt, &str); 17] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, NoClickPreview, OwnMonitor, PrtScRegion, W12MaxFull }
+pub(crate) const OPTS: [(Opt, &str); 18] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -266,10 +308,11 @@ pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::NoClickPreview, "topbar-no-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
+    (Opt::W12MaxFull, "topbar-w12-max-full.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 17]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 18]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 17] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 18] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -968,7 +1011,7 @@ unsafe fn place(hwnd: HWND) {
     ab.hWnd = hwnd;
     // the reserved strip: the bar itself plus the dock's gap under it and the same gap over it. Like macOS, maximized
     // windows stop a little above the dock
-    let strip = if i18n::style::autohide() { 0 } else { bar_h() + 2 * dock_gap() };
+    let strip = bar_strip(i18n::style::autohide(), w12_max_hide(), bar_h(), dock_gap());
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
@@ -1226,7 +1269,7 @@ fn workspace(work: RECT, monitor: RECT) -> RECT {
 /// placement into its monitor's work area; the next restore then lands inside it. Only maximized windows: a
 /// borderless fullscreen game or a window spanning monitors is not zoomed and is left alone.
 unsafe fn fit_normal(w: HWND) {
-    if IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsZoomed(w) == 0 || IsHungAppWindow(w) != 0 {
+    if roundmax::zoomed(w) || IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsZoomed(w) == 0 || IsHungAppWindow(w) != 0 {
         return;
     }
     let mut mi: MONITORINFO = zeroed();
@@ -1251,6 +1294,9 @@ unsafe fn fit_normal(w: HWND) {
 /// that shape to the work area: larger than the monitor on both axes but by no more than the border. A window spanning
 /// monitors or one genuinely larger is much bigger and left alone.
 unsafe fn fit_restored(w: HWND) {
+    if roundmax::zoomed(w) {
+        return;
+    }
     let framed = GetWindowLongW(w, GWL_STYLE) as u32 & (WS_CAPTION | WS_THICKFRAME) == WS_CAPTION | WS_THICKFRAME;
     if !framed || IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsZoomed(w) != 0 || IsHungAppWindow(w) != 0 {
         return;
@@ -2491,8 +2537,8 @@ unsafe fn bar_anim(hwnd: HWND) {
 }
 
 unsafe fn bar_step(hwnd: HWND) {
-    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    // hides for a fullscreen game or video, and with "auto-hide" or W12 maximize-hide while the pointer is away
+    let target = if bar_should_hide(FULLSCREEN.load(Relaxed), i18n::style::autohide(), w12_max_hide(), DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
@@ -2623,11 +2669,19 @@ unsafe fn fs_update(hwnd: HWND) {
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let over = if vert() {
         if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
-    if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
+    } else if pt.x < 0 || pt.x >= sw {
+        false
+    } else if at_top() {
+        pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0)
+    } else {
+        pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0)
+    };
+    let w12_cov = w12_covered();
+    if fs || !(i18n::style::autohide() || dock_covered() || w12_cov) || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
-    let desk = !fs && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
+    let delay = if w12_cov && !i18n::style::autohide() { 350 } else { match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 } };
+    let desk = !fs && now.saturating_sub(DESK_T.get()) >= delay; // #321
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
     }
@@ -2641,7 +2695,7 @@ unsafe fn fs_update(hwnd: HWND) {
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
+    let poll = i18n::style::autohide() || dock() || w12_max_hide() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
     if FS_POLL.replace(poll) != poll {
         if poll {
             SetTimer(hwnd, 3, 250, None);
@@ -2675,9 +2729,96 @@ unsafe fn dock_covered() -> bool {
     r.bottom > top && r.right > x && r.left < x + w
 }
 
+pub(crate) unsafe fn w12_covered() -> bool {
+    if !w12_max_hide() || fly::any_open() {
+        return false;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() || fg == BAR.load(Relaxed) as HWND || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 || IsZoomed(fg) == 0 {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
+    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return false;
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 && (mi.rcMonitor.left, mi.rcMonitor.top) == (0, 0)
+}
+
+/// When a normal (non-maximized) app window takes focus on the primary monitor in W12 max-hide mode,
+/// minimize any maximized app windows sitting behind it so the desktop stays clean behind floating windows.
+unsafe fn w12_minimize_maximized_behind(fg: HWND) {
+    if !w12_max_hide() || fg.is_null() || fg == BAR.load(Relaxed) as HWND || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 || IsZoomed(fg) != 0 {
+        return;
+    }
+    if !GetWindow(fg, GW_OWNER).is_null() {
+        return;
+    }
+    let mut fg_pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut fg_pid);
+    if fg_pid == std::process::id() {
+        return;
+    }
+    let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+    if ex & (WS_EX_NOACTIVATE | WS_EX_TOPMOST) != 0 || (ex & WS_EX_TOOLWINDOW != 0 && ex & WS_EX_APPWINDOW == 0) {
+        return;
+    }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(fg, 14, &mut cloaked as *mut _ as *mut _, 4);
+    if cloaked != 0 {
+        return;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
+    if w12_skip_fg_class(&String::from_utf16_lossy(&cls[..n])) {
+        return;
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let fg_primary = GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+        && (mi.rcMonitor.left, mi.rcMonitor.top) == (0, 0);
+    if !fg_primary {
+        return;
+    }
+    let mut r: RECT = zeroed();
+    GetWindowRect(fg, &mut r);
+    let caption = GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
+    if covers_monitor(r, mi.rcMonitor, caption, false) {
+        return; // borderless fullscreen app/game
+    }
+    let mut wins = Vec::new();
+    collect_windows(&mut wins);
+    let fg_ok = wins.contains(&fg) || caption;
+    if !fg_ok {
+        return;
+    }
+    let root_owner = GetAncestor(fg, GA_ROOTOWNER);
+    for w in wins {
+        if w == fg || IsIconic(w) != 0 || IsZoomed(w) == 0 {
+            continue;
+        }
+        let mut w_pid = 0u32;
+        GetWindowThreadProcessId(w, &mut w_pid);
+        if w_pid == std::process::id() {
+            continue;
+        }
+        let mut wmi: MONITORINFO = zeroed();
+        wmi.cbSize = size_of::<MONITORINFO>() as u32;
+        let cand_primary = GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut wmi) != 0
+            && (wmi.rcMonitor.left, wmi.rcMonitor.top) == (0, 0);
+        let cand_owns_fg = root_owner == w;
+        if w12_should_minimize_behind(true, fg_ok, false, fg_primary, true, cand_primary, cand_owns_fg) {
+            note_minimize(w);
+            ShowWindowAsync(w, SW_SHOWMINNOACTIVE);
+        }
+    }
+}
+
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
+    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() || DESK_HIDE.load(Relaxed) {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -2879,6 +3020,7 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
         0x0003 => {
             mru_note(w, false);
             menubar::dirty(); // it shows the app in front
+            w12_minimize_maximized_behind(w);
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
@@ -3553,6 +3695,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         Left,
         Right,
         Start,
+        Size(HWND),
         Monitor,
         Close,
         Kill,
@@ -3600,6 +3743,11 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         items.push((fly::MItem::new(if s { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单") }), A::Start));
     }
     if !wins.is_empty() {
+        let fg = GetForegroundWindow();
+        let size_win = if wins.contains(&fg) { fg } else { wins[0] };
+        if GetWindowLongW(size_win, GWL_STYLE) as u32 & WS_THICKFRAME != 0 {
+            items.push((fly::MItem::new(t!("Размер окна", "Window size", ja: "ウィンドウ サイズ", pt: "Tamanho da janela", zh: "窗口大小")).hint("›"), A::Size(size_win)));
+        }
         if GetSystemMetrics(SM_CMONITORS) > 1 {
             items.push((fly::MItem::new(t!("На следующий монитор", "Move to the next monitor", ja: "次のモニターへ移動", pt: "Mover para o próximo monitor", zh: "移到下一个显示器")), A::Monitor));
         }
@@ -3609,7 +3757,8 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     let acts: Vec<A> = items.iter().map(|x| x.1).collect();
     let items = items.into_iter().map(|x| x.0).collect();
     let first_pid = wins.first().map_or(0, |&w| { let mut pid = 0; GetWindowThreadProcessId(w, &mut pid); pid });
-    fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
+    let cx = tip_cx(&bar_layout(hwnd), h);
+    fly::menu(cx, Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
                 bring(w);
@@ -3642,6 +3791,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 }
             }
             Some(A::Start) => fly::start_toggle(&launch),
+            Some(A::Size(w)) => appmenu::open_size_menu(w, cx, true),
             Some(A::Monitor) => wins.iter().for_each(|&w| next_monitor(w)),
             Some(A::Close) => wins.iter().for_each(|&w| close_window(w)),
             Some(A::Kill) => {
@@ -4133,7 +4283,9 @@ unsafe fn win_act(act: usize) {
             ShowWindow(fg, if IsIconic(fg) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
         }
         7 if usable => {
-            if IsZoomed(fg) != 0 || roundmax::zoomed(fg) {
+            if roundmax::zoomed(fg) {
+                roundmax::unzoom(fg);
+            } else if IsZoomed(fg) != 0 {
                 PostMessageW(fg, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
             } else {
                 note_minimize(fg);
@@ -4150,6 +4302,29 @@ unsafe fn win_act(act: usize) {
             }
         }
         _ => {}
+    }
+}
+
+/// Opens the window size presets menu for the active (or topmost resizable) window.
+pub(crate) unsafe fn open_fg_size_menu() {
+    let resizable = |w: HWND| -> bool {
+        !w.is_null()
+            && w != BAR.load(Relaxed) as HWND
+            && IsWindowVisible(w) != 0
+            && IsIconic(w) == 0
+            && GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME != 0
+    };
+    let fg = GetForegroundWindow();
+    let target = if resizable(fg) {
+        Some(fg)
+    } else {
+        let mut wins = Vec::new();
+        collect_windows(&mut wins);
+        MRU.with_borrow(|m| mru_sort(&mut wins, m));
+        wins.into_iter().find(|&w| resizable(w))
+    };
+    if let Some(w) = target {
+        appmenu::open_size_menu(w, GetSystemMetrics(SM_CXSCREEN) / 2, true);
     }
 }
 
@@ -4484,6 +4659,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
         WIN_ACT => win_act(wp),
+        WIN_SIZE => open_fg_size_menu(),
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
         ALT_UP if wp == 2 => alt_close(),
@@ -4501,7 +4677,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         CLIPHIST => cliphist::show(),
         CALC_KEY => w12::open_calc(),
         roundmax::ROUND_MAX => roundmax::later(wp as HWND),
-        w12_corners::CORNER_SYNC => w12_corners::sync(hwnd),
+        w12_corners::CORNER_SYNC => {
+            w12_minimize_maximized_behind(GetForegroundWindow());
+            fs_update(hwnd);
+        }
         VOLKEY => {
             menubar::set_from_top(dock()); // the speaker is on the menu bar in the dock style
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
@@ -5156,5 +5335,48 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod w12_hide_tests {
+    use super::{bar_should_hide, bar_strip, w12_should_minimize_behind, w12_skip_fg_class};
+
+    #[test]
+    fn strip_is_zero_when_autohide_or_w12_max_hide() {
+        assert_eq!(bar_strip(false, false, 40, 8), 56);
+        assert_eq!(bar_strip(true, false, 40, 8), 0);
+        assert_eq!(bar_strip(false, true, 40, 8), 0);
+    }
+
+    #[test]
+    fn bar_hides_only_when_fullscreen_or_enabled_desk_hide() {
+        assert!(!bar_should_hide(false, false, false, true));
+        assert!(bar_should_hide(false, false, true, true));
+        assert!(!bar_should_hide(false, false, true, false));
+        assert!(bar_should_hide(false, true, false, true));
+        assert!(bar_should_hide(true, false, false, false));
+    }
+
+    #[test]
+    fn skip_fg_class_filters_dialogs_and_shells_only() {
+        assert!(w12_skip_fg_class("#32770"));
+        assert!(w12_skip_fg_class("Progman"));
+        assert!(w12_skip_fg_class("WinRustBarSettings"));
+        assert!(!w12_skip_fg_class("Notepad"));
+        assert!(!w12_skip_fg_class("RustExplorer"));
+        assert!(!w12_skip_fg_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn minimizes_behind_only_for_normal_primary_app_windows() {
+        assert!(w12_should_minimize_behind(true, true, false, true, true, true, false));
+        assert!(!w12_should_minimize_behind(false, true, false, true, true, true, false));
+        assert!(!w12_should_minimize_behind(true, false, false, true, true, true, false));
+        assert!(!w12_should_minimize_behind(true, true, true, true, true, true, false));
+        assert!(!w12_should_minimize_behind(true, true, false, false, true, true, false));
+        assert!(!w12_should_minimize_behind(true, true, false, true, false, true, false));
+        assert!(!w12_should_minimize_behind(true, true, false, true, true, false, false));
+        assert!(!w12_should_minimize_behind(true, true, false, true, true, true, true));
     }
 }

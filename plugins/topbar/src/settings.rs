@@ -157,6 +157,7 @@ pub(crate) unsafe fn relook(moved: bool) {
     if moved {
         bar_anim(bar);
     }
+    crate::fs_update(bar);
     apply_opacity(bar);
     InvalidateRect(bar, null(), 0);
 }
@@ -390,9 +391,30 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     tile_windows();
                 })
                 .hint("Ctrl+Alt+T"),
+                Row::new(t!("Размер окна (пресеты)", "Window size (presets)", ja: "ウィンドウ サイズ (プリセット)", pt: "Tamanho da janela (presets)", zh: "窗口大小（预设）"), Kind::Action, |_| {
+                    DestroyWindow(WIN.get());
+                    crate::open_fg_size_menu();
+                })
+                .hint("Ctrl+Alt+S"),
             ];
             if style() == st::Style::Dock {
                 v.push(toggle(t!("Развёрнутые окна со скруглёнными углами", "Maximized windows with round corners", ja: "最大化したウィンドウも角を丸く", pt: "Janelas maximizadas com cantos redondos", zh: "最大化窗口保留圆角"), crate::roundmax::on(), || crate::roundmax::set_on(!crate::roundmax::on())));
+            }
+            if style() == st::Style::W12 {
+                v.push(toggle(
+                    t!(
+                        "W12: скрывать панель при развёрнутом окне",
+                        "W12: auto-hide bar when a window is maximized",
+                        ja: "W12: ウィンドウ最大化時にバーを自動非表示",
+                        pt: "W12: ocultar a barra ao maximizar janelas",
+                        zh: "W12：窗口最大化时自动隐藏任务栏"
+                    ),
+                    crate::opt(Opt::W12MaxFull) != 0,
+                    || {
+                        flip(Opt::W12MaxFull);
+                        relook(true);
+                    },
+                ));
             }
             if style() == st::Style::SuperWxp {
                 v.push(toggle(t!("Группировать окна на панели", "Group taskbar windows", ja: "タスクバーのウィンドウをグループ化", pt: "Agrupar janelas na barra de tarefas", zh: "合并任务栏上的窗口"), st::wxp_group(), || {
