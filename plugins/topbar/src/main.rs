@@ -326,14 +326,21 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
     let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }
 
+fn uses_with<R>(f: impl FnOnce(&HashMap<String, u32>) -> R) -> R {
+    let mut g = USAGE.lock().unwrap();
+    let m = g.get_or_insert_with(|| {
+        std::fs::read_to_string(appdata_file("topbar-usage.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.rsplit_once('\t'))
+            .filter_map(|(k, n)| Some((k.to_string(), n.parse().ok()?)))
+            .collect()
+    });
+    f(m)
+}
+
 fn uses(name: &str) -> u32 {
-    USAGE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(|| std::fs::read_to_string(appdata_file("topbar-usage.txt")).unwrap_or_default().lines().filter_map(|l| l.rsplit_once('\t')).filter_map(|(k, n)| Some((k.to_string(), n.parse().ok()?))).collect())
-        .get(name)
-        .copied()
-        .unwrap_or(0)
+    uses_with(|m| m.get(name).copied().unwrap_or(0))
 }
 /// Counts one launch of the shortcut at `path` (by file name, so the same app pinned and in Start counts together).
 fn bump(path: &str) {
@@ -372,6 +379,7 @@ thread_local! {
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows in the order they appeared (preview arrows swap two)
     static BAR_SLOTS: RefCell<Vec<SlotId>> = const { RefCell::new(Vec::new()) }; // unified left-to-right button order (pins + open windows)
     static BTN_SLOTS: RefCell<Vec<SlotId>> = const { RefCell::new(Vec::new()) }; // displayed SlotId per primary button (BTNS[1..primary])
+    static BTN_KEYS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) }; // app group key per primary button (BTNS[1..primary])
     static BAR_DRAG: Cell<Option<BarDrag>> = const { Cell::new(None) };
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
@@ -1442,9 +1450,9 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
     .unwrap_or_default()
 }
 
-/// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
-unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
-    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), icon_px());
+/// The target's own icon at `px`: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
+unsafe fn lnk_icon_px(lnk: &[u16], target: &str, px: i32) -> HICON {
+    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), px);
     if !ic.is_null() {
         return ic;
     }
@@ -1458,6 +1466,11 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
         icon = sfi.hIcon;
     }
     icon
+}
+
+/// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
+unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
+    lnk_icon_px(lnk, target, icon_px())
 }
 
 /// Size app icons are drawn at. Icons are loaded at exactly this size:
@@ -1825,6 +1838,18 @@ thread_local! {
     static PRIMARY_N: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+unsafe fn btn_group_key(b: &Btn, explorer: &str, explorer_pinned: bool) -> Option<String> {
+    let &w = b.wins.first()?;
+    let raw = exe_of(w);
+    let exe = as_pinned_exe(&raw, explorer, explorer_pinned);
+    let aumid = win_meta(w).0;
+    if exe.is_empty() || (is_host(&raw) && aumid.is_empty()) {
+        None
+    } else {
+        Some(format!("{exe}|{aumid}"))
+    }
+}
+
 fn refresh_buttons() {
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { collect_windows(&mut wins) };
@@ -1888,34 +1913,61 @@ fn refresh_buttons() {
     if wxp {
         partition_closed_pins_left(&mut raw_slots, |(_, b)| !b.wins.is_empty());
     }
-    let mut btn_slots: Vec<SlotId> = raw_slots.iter().map(|(id, _)| id.clone()).collect();
+    let mut items: Vec<(SlotId, Btn, Option<String>)> = raw_slots
+        .into_iter()
+        .map(|(id, b)| {
+            let k = unsafe { btn_group_key(&b, &explorer, explorer_pinned) };
+            (id, b, k)
+        })
+        .collect();
+    cluster_same_app(&mut items, |(_, _, k)| k.clone());
+    let mut btn_slots = Vec::with_capacity(items.len());
+    let mut btn_keys = Vec::with_capacity(items.len());
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 }];
-    btns.extend(raw_slots.into_iter().map(|(_, b)| b));
+    for (id, b, k) in items {
+        btn_slots.push(id);
+        btn_keys.push(k);
+        btns.push(b);
+    }
     let mut primary = btns.len();
     if opt(Opt::OwnMonitor) != 0 && second::enabled() {
         let of = |w: HWND| unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) } as isize;
         let main = unsafe { MonitorFromWindow(BAR.load(Relaxed) as HWND, MONITOR_DEFAULTTOPRIMARY) } as isize;
-        btn_slots = btns
+        let kept: Vec<(SlotId, Option<String>)> = btns
             .iter()
             .skip(1)
-            .zip(btn_slots)
+            .zip(btn_slots.into_iter().zip(btn_keys))
             .filter(|(b, _)| b.pin.is_some() || b.wins.iter().any(|&w| of(w) == main))
-            .map(|(_, id)| id)
+            .map(|(_, sk)| sk)
             .collect();
+        (btn_slots, btn_keys) = kept.into_iter().unzip();
         (btns, primary) = by_monitor(btns, main, of);
-        if wxp && btn_slots.len() == primary.saturating_sub(1) {
+        if btn_slots.len() == primary.saturating_sub(1) {
             let tail = btns.split_off(primary);
-            let mut paired: Vec<(Btn, SlotId)> = btns.drain(1..).zip(btn_slots).collect();
-            partition_closed_pins_left(&mut paired, |(b, _)| !b.wins.is_empty());
+            let mut paired: Vec<(Btn, SlotId, Option<String>)> = btns
+                .drain(1..)
+                .zip(btn_slots)
+                .map(|(b, id)| {
+                    let k = unsafe { btn_group_key(&b, &explorer, explorer_pinned) };
+                    (b, id, k)
+                })
+                .collect();
+            if wxp {
+                partition_closed_pins_left(&mut paired, |(b, _, _)| !b.wins.is_empty());
+            }
+            cluster_same_app(&mut paired, |(_, _, k)| k.clone());
             btn_slots = Vec::with_capacity(paired.len());
-            for (b, id) in paired {
+            btn_keys = Vec::with_capacity(paired.len());
+            for (b, id, k) in paired {
                 btns.push(b);
                 btn_slots.push(id);
+                btn_keys.push(k);
             }
             btns.extend(tail);
         }
     }
     BTN_SLOTS.set(btn_slots);
+    BTN_KEYS.set(btn_keys);
     PRIMARY_N.set(primary);
     BTNS.set(btns);
 }
@@ -2362,6 +2414,99 @@ fn move_slot(slots: &mut Vec<SlotId>, src: usize, dst: usize) -> bool {
     true
 }
 
+/// Stable clustering: moves every item sharing a non-empty `Some(k)` directly after the first
+/// occurrence of `k`, preserving relative order of distinct groups and of items within each group.
+fn cluster_same_app<T>(items: &mut Vec<T>, key: impl Fn(&T) -> Option<String>) {
+    let mut keys: Vec<Option<String>> = Vec::with_capacity(items.len());
+    let mut buckets: Vec<Vec<T>> = Vec::with_capacity(items.len());
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for item in items.drain(..) {
+        match key(&item) {
+            Some(k) if !k.is_empty() => {
+                if let Some(&bi) = by_key.get(&k) {
+                    buckets[bi].push(item);
+                } else {
+                    let bi = buckets.len();
+                    by_key.insert(k.clone(), bi);
+                    keys.push(Some(k));
+                    buckets.push(vec![item]);
+                }
+            }
+            _ => {
+                keys.push(None);
+                buckets.push(vec![item]);
+            }
+        }
+    }
+    let _ = keys;
+    for b in buckets {
+        items.extend(b);
+    }
+}
+
+fn move_slot_group(slots: &mut Vec<SlotId>, moving: &[SlotId], anchor: &SlotId, before: bool) -> bool {
+    if moving.is_empty() || moving.contains(anchor) {
+        return false;
+    }
+    let orig = slots.clone();
+    slots.retain(|id| !moving.contains(id));
+    let Some(pos) = slots.iter().position(|id| id == anchor) else {
+        *slots = orig;
+        return false;
+    };
+    let ins = if before { pos } else { pos + 1 };
+    for (offset, id) in moving.iter().enumerate() {
+        slots.insert(ins + offset, id.clone());
+    }
+    *slots != orig
+}
+
+fn drag_step_clustered(
+    bounds: &[(usize, i32, i32)],
+    keys: &[Option<String>],
+    cur: usize,
+    pos: i32,
+    min_idx: usize,
+    max_idx: usize,
+) -> usize {
+    let key_of = |idx: usize| idx.checked_sub(1).and_then(|i| keys.get(i)).and_then(|k| k.as_deref());
+    let cur_k = key_of(cur);
+    let cluster_span = |k: &str| -> (i32, i32) {
+        let mut min_l = i32::MAX;
+        let mut max_r = i32::MIN;
+        for &(i, l, r) in bounds {
+            if key_of(i) == Some(k) {
+                min_l = min_l.min(l);
+                max_r = max_r.max(r);
+            }
+        }
+        (min_l, max_r)
+    };
+    if cur < max_idx {
+        if let Some(&(_, l, r)) = bounds.iter().find(|&&(i, _, _)| i == cur + 1) {
+            let (sl, sr) = match key_of(cur + 1) {
+                Some(nk) if Some(nk) != cur_k => cluster_span(nk),
+                _ => (l, r),
+            };
+            if pos > (sl + sr) / 2 {
+                return cur + 1;
+            }
+        }
+    }
+    if cur > min_idx {
+        if let Some(&(_, l, r)) = bounds.iter().find(|&&(i, _, _)| i == cur - 1) {
+            let (sl, sr) = match key_of(cur - 1) {
+                Some(nk) if Some(nk) != cur_k => cluster_span(nk),
+                _ => (l, r),
+            };
+            if pos < (sl + sr) / 2 {
+                return cur - 1;
+            }
+        }
+    }
+    cur
+}
+
 /// Stable partition: puts closed pinned items (`is_open == false`) before open items (`is_open == true`).
 fn partition_closed_pins_left<T>(items: &mut [T], is_open: impl Fn(&T) -> bool) {
     items.sort_by_key(|item| is_open(item) as u8);
@@ -2434,25 +2579,58 @@ unsafe fn btn_bounds(hwnd: HWND) -> Vec<(usize, i32, i32)> {
     }).collect()
 }
 
-unsafe fn move_bar_btn(src: usize, dst: usize) -> bool {
+unsafe fn move_bar_btn(src: usize, dst: usize) -> Option<usize> {
     let (Some(s_id), Some(d_id)) = BTN_SLOTS.with_borrow(|bs| {
         (
             src.checked_sub(1).and_then(|i| bs.get(i).cloned()),
             dst.checked_sub(1).and_then(|i| bs.get(i).cloned()),
         )
     }) else {
-        return false;
+        return None;
     };
-    let moved = BAR_SLOTS.with_borrow_mut(|slots| {
-        let (Some(s), Some(d)) = (slots.iter().position(|x| *x == s_id), slots.iter().position(|x| *x == d_id)) else {
-            return false;
-        };
-        move_slot(slots, s, d)
+    let (s_key, d_key) = BTN_KEYS.with_borrow(|bk| {
+        (
+            src.checked_sub(1).and_then(|i| bk.get(i)).and_then(|k| k.clone()),
+            dst.checked_sub(1).and_then(|i| bk.get(i)).and_then(|k| k.clone()),
+        )
     });
-    if moved {
-        refresh_buttons();
+    let moved = if s_key.is_some() && s_key == d_key {
+        BAR_SLOTS.with_borrow_mut(|slots| {
+            let (Some(s), Some(d)) = (slots.iter().position(|x| *x == s_id), slots.iter().position(|x| *x == d_id)) else {
+                return false;
+            };
+            move_slot(slots, s, d)
+        })
+    } else {
+        let moving: Vec<SlotId> = match &s_key {
+            Some(k) => BTN_SLOTS.with_borrow(|bs| {
+                BTN_KEYS.with_borrow(|bk| {
+                    bs.iter()
+                        .zip(bk.iter())
+                        .filter(|(_, key)| key.as_deref() == Some(k.as_str()))
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                })
+            }),
+            None => vec![s_id.clone()],
+        };
+        let anchor = match &d_key {
+            Some(dk) => BTN_SLOTS.with_borrow(|bs| {
+                BTN_KEYS.with_borrow(|bk| {
+                    let iter = bs.iter().zip(bk.iter()).filter(|(_, key)| key.as_deref() == Some(dk.as_str())).map(|(id, _)| id.clone());
+                    if dst < src { iter.into_iter().next() } else { iter.into_iter().last() }
+                })
+            })
+            .unwrap_or(d_id),
+            None => d_id,
+        };
+        BAR_SLOTS.with_borrow_mut(|slots| move_slot_group(slots, &moving, &anchor, dst < src))
+    };
+    if !moved {
+        return None;
     }
-    moved
+    refresh_buttons();
+    BTN_SLOTS.with_borrow(|bs| bs.iter().position(|x| *x == s_id).map(|i| i + 1))
 }
 
 unsafe fn persist_pin_order_from_slots() {
@@ -4811,10 +4989,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let (min_idx, max_idx) = drag_bounds_for_btn(style() == i18n::style::Style::SuperWxp, &open_flags, d.btn);
                     if min_idx < max_idx {
                         let bounds = btn_bounds(hwnd);
-                        let next = drag_step(&bounds, d.btn, pos, min_idx, max_idx);
-                        if next != d.btn && move_bar_btn(d.btn, next) {
-                            d.btn = next;
-                            HOT.set(next as i32);
+                        let keys = BTN_KEYS.with_borrow(|k| k.clone());
+                        let next = drag_step_clustered(&bounds, &keys, d.btn, pos, min_idx, max_idx);
+                        if next != d.btn {
+                            if let Some(landed) = move_bar_btn(d.btn, next) {
+                                d.btn = landed;
+                                HOT.set(landed as i32);
+                            }
                         }
                     }
                 }
@@ -5420,7 +5601,7 @@ mod monitor_tests {
 
 #[cfg(test)]
 mod wxp_pin_order_tests {
-    use super::{drag_bounds_for_btn, partition_closed_pins_left};
+    use super::{SlotId, cluster_same_app, drag_bounds_for_btn, drag_step_clustered, move_slot_group, partition_closed_pins_left};
 
     #[test]
     fn closed_pins_stay_left_with_relative_order_preserved() {
@@ -5438,6 +5619,51 @@ mod wxp_pin_order_tests {
         assert_eq!(drag_bounds_for_btn(true, &flags, 5), (3, 5));
         assert_eq!(drag_bounds_for_btn(false, &flags, 2), (1, 5));
         assert_eq!(drag_bounds_for_btn(true, &[], 1), (1, 0));
+    }
+
+    #[test]
+    fn cluster_same_app_keeps_same_app_windows_adjacent() {
+        let mut items = vec![
+            (None, "pin1"),
+            (Some("code"), "code1"),
+            (Some("chrome"), "ch1"),
+            (Some("code"), "code2"),
+            (Some("notepad"), "np1"),
+            (Some("chrome"), "ch2"),
+            (Some("code"), "code3"),
+        ];
+        cluster_same_app(&mut items, |&(k, _)| k.map(str::to_string));
+        let names: Vec<&str> = items.into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, vec!["pin1", "code1", "code2", "code3", "ch1", "ch2", "np1"]);
+    }
+
+    #[test]
+    fn move_slot_group_moves_clusters_and_singles_cleanly() {
+        let c1 = SlotId::Win(1);
+        let c2 = SlotId::Win(2);
+        let np = SlotId::Win(3);
+        let mut slots = vec![c1.clone(), c2.clone(), np.clone()];
+        assert!(move_slot_group(&mut slots, &[c1.clone(), c2.clone()], &np, false));
+        assert_eq!(slots, vec![np.clone(), c1.clone(), c2.clone()]);
+        assert!(move_slot_group(&mut slots, &[np.clone()], &c2, false));
+        assert_eq!(slots, vec![c1.clone(), c2.clone(), np.clone()]);
+        assert!(move_slot_group(&mut slots, &[np.clone()], &c1, true));
+        assert_eq!(slots, vec![np, c1, c2]);
+    }
+
+    #[test]
+    fn drag_step_clustered_uses_neighbor_cluster_span_across_groups() {
+        let bounds = vec![(1, 0, 100), (2, 100, 200), (3, 200, 300)];
+        let keys = vec![
+            Some("np".to_string()),
+            Some("code".to_string()),
+            Some("code".to_string()),
+        ];
+        // np (1) dragging right past code cluster [100..300] (midpoint 200):
+        assert_eq!(drag_step_clustered(&bounds, &keys, 1, 160, 1, 3), 1);
+        assert_eq!(drag_step_clustered(&bounds, &keys, 1, 210, 1, 3), 2);
+        // within the same cluster (code[1] <-> code[2]), swaps normally at midpoint 200:
+        assert_eq!(drag_step_clustered(&bounds, &keys, 2, 260, 1, 3), 3);
     }
 }
 

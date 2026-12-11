@@ -1,10 +1,10 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -125,8 +125,126 @@ fn phy_name(t: i32) -> &'static str {
 }
 
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
+static APPS_GEN: AtomicU32 = AtomicU32::new(1);
+static APPS_SCANNING: AtomicBool = AtomicBool::new(false);
+static APPS_LAST_MS: AtomicU64 = AtomicU64::new(0);
+pub(super) static FLY_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
+
+pub(super) fn invalidate_open_fly() {
+    let h = FLY_HWND.load(Relaxed) as HWND;
+    if !h.is_null() && unsafe { IsWindow(h) != 0 } {
+        unsafe { InvalidateRect(h, null(), 0) };
+    }
+}
+
+fn should_rescan_apps(scanning: bool, empty: bool, last_ms: u64, now: u64) -> bool {
+    !scanning && (empty || last_ms == 0 || now.saturating_sub(last_ms) >= 60_000)
+}
+
+fn open_anim_alpha(t: f32) -> u8 {
+    let p = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    (72.0 + p * 183.0).round() as u8
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IconKey {
+    path: Vec<u16>,
+    px: i32,
+    kind: u8,
+}
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<IconKey, Option<isize>>>> = OnceLock::new();
+static ICON_TX: OnceLock<std::sync::mpsc::Sender<IconKey>> = OnceLock::new();
+
+fn icon_cache() -> &'static Mutex<HashMap<IconKey, Option<isize>>> {
+    ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn load_icon_sync(key: &IconKey) -> HICON {
+    let raw = wstr(&key.path);
+    match key.kind {
+        1 => {
+            let cmd = resolve_cmd(&raw);
+            if w12::is_explorer(&cmd) || w12::is_explorer(&lnk_target(&key.path)) {
+                return winrust_common::w12icon::explorer(key.px);
+            }
+            let mut ic = item_icon(&cmd, key.px);
+            if ic.is_null() {
+                ic = lnk_icon_px(&key.path, &lnk_target(&key.path), key.px);
+            }
+            ic
+        }
+        2 => {
+            if w12::is_explorer(&raw) || w12::is_explorer(&lnk_target(&key.path)) {
+                return winrust_common::w12icon::explorer_wxp(key.px);
+            }
+            let t = lnk_target(&key.path);
+            lnk_icon_px(&key.path, &t, key.px)
+        }
+        _ => {
+            let t = lnk_target(&key.path);
+            lnk_icon_px(&key.path, &t, key.px)
+        }
+    }
+}
+
+fn icon_tx() -> &'static std::sync::mpsc::Sender<IconKey> {
+    ICON_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IconKey>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut last_paint = 0u64;
+            while let Ok(first) = rx.recv() {
+                let mut key = first;
+                loop {
+                    let ic = load_icon_sync(&key);
+                    icon_cache().lock().unwrap().insert(key, Some(ic as isize));
+                    let now = now_ms();
+                    if now.saturating_sub(last_paint) >= 32 {
+                        invalidate_open_fly();
+                        last_paint = now;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => key = next,
+                        Err(_) => break,
+                    }
+                }
+                invalidate_open_fly();
+                last_paint = now_ms();
+            }
+        });
+        tx
+    })
+}
+
+pub(super) unsafe fn start_icon_async(path: &[u16], px: i32, kind: u8) -> HICON {
+    if kind == 1 && w12::is_explorer(&wstr(path)) {
+        let ic = w12::explorer_icon(px);
+        if !ic.is_null() {
+            return ic;
+        }
+    }
+    if kind == 2 && w12::is_explorer(&wstr(path)) {
+        let ic = wxp::explorer_icon(px);
+        if !ic.is_null() {
+            return ic;
+        }
+    }
+    let key = IconKey { path: path.to_vec(), px, kind };
+    let mut cache = icon_cache().lock().unwrap();
+    match cache.get(&key) {
+        Some(Some(h)) => *h as HICON,
+        Some(None) => null_mut(),
+        None => {
+            cache.insert(key.clone(), None);
+            drop(cache);
+            let _ = icon_tx().send(key);
+            null_mut()
+        }
+    }
+}
 const ROWS: usize = 10;
 /// The app list starts under the store banner, or in its place (#352).
 fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
@@ -145,7 +263,8 @@ thread_local! {
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
-    static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
+    static FILTER_CACHE: RefCell<Option<(String, u32, u8, Vec<usize>)>> = const { RefCell::new(None) };
+    static RS_EXE_OK: Cell<(bool, u64)> = const { Cell::new((false, 0)) };
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
@@ -201,6 +320,16 @@ fn weekday_initials() -> [&'static str; 7] {
 
 /// Background: collects the Start menu shortcuts once.
 pub fn load_apps() {
+    if APPS_SCANNING.swap(true, Relaxed) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            APPS_SCANNING.store(false, Relaxed);
+        }
+    }
+    let _guard = Guard;
     fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -247,6 +376,9 @@ pub fn load_apps() {
     v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); (g, id) }));
     v.sort_by_key(|a| a.0.to_lowercase());
     *APPS.lock().unwrap() = v;
+    APPS_GEN.fetch_add(1, Relaxed);
+    APPS_LAST_MS.store(unsafe { now_ms() }, Relaxed);
+    invalidate_open_fly();
 }
 
 const GROUP: &str = "group:";
@@ -347,7 +479,12 @@ fn pin_file() -> PathBuf {
 }
 
 fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let next: Vec<String> = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let mut g = PINNED.lock().unwrap();
+    if *g != next {
+        *g = next;
+        APPS_GEN.fetch_add(1, Relaxed);
+    }
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -413,6 +550,7 @@ pub fn start_toggle(path: &str) {
         None => p.push(path.to_string()),
     }
     let _ = std::fs::write(pin_file(), p.join("\n"));
+    APPS_GEN.fetch_add(1, Relaxed);
 }
 
 static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -422,8 +560,14 @@ static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 fn find_loose_exes(hw: HWND) {
     let q = QUERY.with_borrow(|q| q.trim().to_string());
     let gen_ = EXE_GEN.fetch_add(1, Relaxed) + 1;
-    let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
-    if q.chars().count() < 2 || !rs.is_file() {
+    let now = unsafe { now_ms() };
+    let (mut rs_ok, checked_at) = RS_EXE_OK.get();
+    if checked_at == 0 || now.saturating_sub(checked_at) >= 30_000 {
+        let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
+        rs_ok = rs.is_file();
+        RS_EXE_OK.set((rs_ok, now));
+    }
+    if q.chars().count() < 2 || !rs_ok {
         return;
     }
     let hw = hw as isize;
@@ -447,6 +591,7 @@ fn find_loose_exes(hw: HWND) {
         }
         drop(apps);
         if added {
+            APPS_GEN.fetch_add(1, Relaxed);
             unsafe { InvalidateRect(hw as HWND, null(), 0) };
         }
     });
@@ -454,44 +599,62 @@ fn find_loose_exes(hw: HWND) {
 
 fn filtered() -> Vec<usize> {
     let q = QUERY.with_borrow(|q| q.to_lowercase());
+    let mut apps_gen = APPS_GEN.load(Relaxed);
+    let mode = ((wxp_start() && WXP_ALL.get()) as u8) | (((w12s() && w12_start::all_apps()) as u8) << 1);
+    if let Some(hit) = FILTER_CACHE.with_borrow(|c| {
+        c.as_ref().and_then(|(cq, cg, cm, v)| (*cq == q && *cg == apps_gen && *cm == mode).then(|| v.clone()))
+    }) {
+        return hit;
+    }
     let mut apps = APPS.lock().unwrap();
-    if q.is_empty() {
+    let out = if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
         // nothing pinned yet (or Super WXP/W12 "All" clicked): every app, A to Z, like Windows' "All apps"
-        if pinned.is_empty() || (wxp_start() && WXP_ALL.get()) || (w12s() && w12_start::all_apps()) {
-            return (0..apps.len()).collect();
-        }
-        // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
-        // rest, so one pinned app does not hide all the others (#273)
-        let v: Vec<usize> = pinned
-            .iter()
-            .map(|p| {
-                let w = wide(p);
-                apps.iter().position(|a| a.1 == w).unwrap_or_else(|| {
-                    let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
-                    apps.push((name, w));
-                    apps.len() - 1
+        if pinned.is_empty() || mode != 0 {
+            (0..apps.len()).collect()
+        } else {
+            // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
+            // rest, so one pinned app does not hide all the others (#273)
+            let mut pushed = false;
+            let v: Vec<usize> = pinned
+                .iter()
+                .map(|p| {
+                    let w = wide(p);
+                    apps.iter().position(|a| a.1 == w).unwrap_or_else(|| {
+                        let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                        let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
+                        apps.push((name, w));
+                        pushed = true;
+                        apps.len() - 1
+                    })
                 })
-            })
-            .collect();
-        let paths: Vec<String> = apps.iter().map(|a| wstr(&a.1)).collect();
-        return grouped(&paths, v, &OPEN_GROUP.lock().unwrap());
-    }
-    // typed in the wrong layout: those matches come after the direct ones
-    let fq = flip_layout(&q);
-    let mut v: Vec<(u8, u32, usize)> = apps
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| !wstr(&a.1).starts_with(GROUP))
-        .filter_map(|(i, a)| {
-            let n = a.0.to_lowercase();
-            let s = score(&n, &q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
-            Some((s, u32::MAX - uses(&n), i))
-        })
-        .collect();
-    v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
-    v.into_iter().map(|x| x.2).collect()
+                .collect();
+            if pushed {
+                apps_gen = APPS_GEN.fetch_add(1, Relaxed) + 1;
+            }
+            let paths: Vec<String> = apps.iter().map(|a| wstr(&a.1)).collect();
+            grouped(&paths, v, &OPEN_GROUP.lock().unwrap())
+        }
+    } else {
+        // typed in the wrong layout: those matches come after the direct ones
+        let fq = flip_layout(&q);
+        let mut v: Vec<(u8, u32, usize)> = uses_with(|usage| {
+            apps.iter()
+                .enumerate()
+                .filter(|(_, a)| !wstr(&a.1).starts_with(GROUP))
+                .filter_map(|(i, a)| {
+                    let n = a.0.to_lowercase();
+                    let s = score(&n, &q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
+                    let u = usage.get(&n).copied().unwrap_or(0);
+                    Some((s, u32::MAX - u, i))
+                })
+                .collect()
+        });
+        v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
+        v.into_iter().map(|x| x.2).collect()
+    };
+    FILTER_CACHE.set(Some((q, apps_gen, mode, out.clone())));
+    out
 }
 
 /// The built-in panel through the video driver (`\\.\LCD`, what Windows' own slider talks to): needs no admin rights and no
@@ -1169,6 +1332,7 @@ pub fn context_menu(x: i32) {
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
+    FLY_HWND.store(0, Relaxed);
     FLY.set(None);
     if h.is_null() {
         return;
@@ -1209,9 +1373,9 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
+        let t = (now.saturating_sub(T0.get()) as f32 / 130.0).min(1.0);
         let p = 1.0 - (1.0 - t).powi(3);
-        SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
+        SetLayeredWindowAttributes(hw, 0, open_anim_alpha(t), LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
@@ -1313,7 +1477,14 @@ pub fn toggle(k: Kind) {
                 if w12s() {
                     w12_start::on_open();
                 }
-                std::thread::spawn(load_apps); // apps installed since the last open show up (the panel repaints every second)
+                if should_rescan_apps(
+                    APPS_SCANNING.load(Relaxed),
+                    APPS.lock().unwrap().is_empty(),
+                    APPS_LAST_MS.load(Relaxed),
+                    now_ms(),
+                ) {
+                    std::thread::spawn(load_apps); // apps installed since the last open show up
+                }
             }
             _ => {}
         }
@@ -1334,7 +1505,7 @@ pub fn toggle(k: Kind) {
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        SetLayeredWindowAttributes(hw, 0, open_anim_alpha(0.0), LWA_ALPHA);
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
@@ -1346,9 +1517,11 @@ pub fn toggle(k: Kind) {
         T0.set(now_ms());
         SetWindowRgn(hw, if k == Kind::Start && w12s() { w12_start::region() } else { CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)) }, 1);
         FH.set(hw);
+        FLY_HWND.store(hw as isize, Relaxed);
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
+        UpdateWindow(hw);
         SetTimer(hw, 1, 1000, None);
         SetTimer(hw, 3, 15, None);
     }
@@ -1384,6 +1557,7 @@ unsafe fn launch(i: usize) -> bool {
     if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
         let mut open = OPEN_GROUP.lock().unwrap();
         *open = if *open == g { String::new() } else { g.to_string() };
+        APPS_GEN.fetch_add(1, Relaxed);
         InvalidateRect(FH.get(), null(), 0);
         return false; // the panel stays
     }
@@ -2201,35 +2375,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     if sel {
                         fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, rgb(180, 234, 255), sc(3));
                     }
-                    thread_local! {
-                        static WXP_EXP_LNK: RefCell<HashMap<Vec<u16>, bool>> = RefCell::new(HashMap::new());
-                    }
-                    let is_exp = WXP_EXP_LNK.with_borrow_mut(|m| {
-                        *m.entry(app.1.clone()).or_insert_with(|| {
-                            w12::is_explorer(&wstr(&app.1)) || w12::is_explorer(&lnk_target(&app.1))
-                        })
-                    });
-                    let ic = if is_exp {
-                        let wxp_ic = wxp::explorer_icon(sc(32));
-                        if !wxp_ic.is_null() {
-                            wxp_ic
-                        } else {
-                            ICONS.with_borrow_mut(|m| {
-                                *m.entry(app.1.clone()).or_insert_with(|| {
-                                    let t = lnk_target(&app.1);
-                                    lnk_icon(&app.1, &t)
-                                })
-                            })
-                        }
-                    } else {
-                        ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
-                            })
-                        })
-                    };
                     let isz = sc(26);
+                    let ic = start_icon_async(&app.1, isz.max(sc(32)), 2);
                     if !ic.is_null() {
                         DrawIconEx(dc, rc.left + sc(10), (rc.top + rc.bottom - isz) / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
                     }
@@ -2309,12 +2456,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         if sel {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
-                        let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
-                            })
-                        });
+                        let ic = start_icon_async(&app.1, icon_px(), 0);
                         let id = wstr(&app.1);
                         let folder = id.strip_prefix(GROUP);
                         if folder.is_some() {
@@ -2682,6 +2824,22 @@ mod tests {
         assert_eq!(super::right_fly_x(1920, 360, 8, Some(1510)), 1150);
         assert_eq!(super::right_fly_x(1920, 360, 8, Some(1920)), 1552);
         assert_eq!(super::right_fly_x(400, 360, 8, Some(300)), 8);
+    }
+
+    #[test]
+    fn rescan_apps_throttles_redundant_scans() {
+        assert!(!super::should_rescan_apps(true, true, 0, 100_000));
+        assert!(super::should_rescan_apps(false, true, 50_000, 50_100));
+        assert!(super::should_rescan_apps(false, false, 0, 10_000));
+        assert!(!super::should_rescan_apps(false, false, 10_000, 20_000));
+        assert!(super::should_rescan_apps(false, false, 10_000, 70_000));
+    }
+
+    #[test]
+    fn open_anim_alpha_starts_visible_and_finishes_opaque() {
+        assert_eq!(super::open_anim_alpha(0.0), 72);
+        assert_eq!(super::open_anim_alpha(1.0), 255);
+        assert!(super::open_anim_alpha(0.5) > 72);
     }
 }
 

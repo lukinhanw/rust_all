@@ -13,19 +13,29 @@ const XR: i32 = W - 24; // its right edge
 const XM: i32 = (X0 + XR) / 2; // between the two cards / folders
 const LIST_ROWS: usize = 11;
 
+static LAST_FILE: Mutex<Option<(String, String)>> = Mutex::new(None);
+static LAST_FILE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AVATAR_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECENT_NAMES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
 thread_local! {
     static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 Start, 1 every app, 2 Create
     static POW: Cell<bool> = const { Cell::new(false) }; // the power choices are open
-    static FILE: RefCell<Option<(String, String)>> = const { RefCell::new(None) }; // the last file opened: (path, name)
-    static BIG: RefCell<HashMap<(Vec<u16>, i32), isize>> = RefCell::new(HashMap::new()); // app icons at the page's sizes
-    static AVATAR: Cell<Option<usize>> = const { Cell::new(None) }; // the user's picture (GpImage), 0 = none
 }
 
-/// Start just opened: back to the first page, and the newest file looked up again.
+/// Start just opened: back to the first page, and the newest file looked up in the background.
 pub(super) fn on_open() {
     PAGE.set(0);
     POW.set(false);
-    FILE.set(unsafe { last_file() });
+    let gen_ = LAST_FILE_GEN.fetch_add(1, Relaxed) + 1;
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let found = last_file();
+        if LAST_FILE_GEN.load(Relaxed) == gen_ {
+            *LAST_FILE.lock().unwrap() = found;
+            super::invalidate_open_fly();
+        }
+    });
 }
 
 /// Every app is listed (the Apps page), instead of only the ones pinned to Start.
@@ -59,13 +69,23 @@ fn recent_file() -> PathBuf {
     appdata_file("topbar-recent.txt")
 }
 
+fn recent_names() -> Vec<String> {
+    RECENT_NAMES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(|| std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(str::to_string).collect())
+        .clone()
+}
+
 /// Remembers an app launch (by name) for "Recently used": newest first, at most 24.
 pub(crate) fn note_launch(name: &str) {
     let name = name.trim().to_lowercase();
     if name.is_empty() {
         return;
     }
-    let mut v: Vec<String> = std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(str::to_string).filter(|l| !l.is_empty() && *l != name).collect();
+    let mut g = RECENT_NAMES.lock().unwrap();
+    let v = g.get_or_insert_with(|| std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(str::to_string).collect());
+    v.retain(|l| !l.is_empty() && *l != name);
     v.insert(0, name);
     v.truncate(24);
     let _ = std::fs::write(recent_file(), v.join("\n") + "\n");
@@ -85,7 +105,7 @@ fn most_used(n: usize) -> Vec<usize> {
 
 /// The apps opened last, then the most used ones until there are six.
 fn recent_apps() -> Vec<usize> {
-    let names: Vec<String> = std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(str::to_string).collect();
+    let names = recent_names();
     let mut v: Vec<usize> = {
         let apps = APPS.lock().unwrap();
         names.iter().filter_map(|n| by_name(&apps, n)).collect()
@@ -124,41 +144,33 @@ fn essentials() -> Vec<usize> {
     v
 }
 
-/// An app's icon at `px` (the shell's own rendering, cached).
+/// An app's icon at `px` (loaded asynchronously on a background worker, cached).
 unsafe fn big_icon(path: &[u16], px: i32) -> HICON {
-    let key = (path.to_vec(), px);
-    if let Some(h) = BIG.with_borrow(|m| m.get(&key).copied()) {
-        return h as HICON;
-    }
-    let cmd = resolve_cmd(&wstr(path));
-    // File Explorer (its own entry or a shortcut to it) wears the style's own icon
-    if crate::w12::is_explorer(&cmd) || crate::w12::is_explorer(&lnk_target(path)) {
-        let ic = crate::w12::explorer_icon(px);
-        BIG.with_borrow_mut(|m| m.insert(key, ic as isize));
-        return ic;
-    }
-    let mut ic = item_icon(&cmd, px);
-    if ic.is_null() {
-        ic = lnk_icon(path, &lnk_target(path));
-    }
-    BIG.with_borrow_mut(|m| m.insert(key, ic as isize));
-    ic
+    super::start_icon_async(path, px, 1)
 }
 
-/// The user's account picture (Windows keeps it under Public\AccountPictures\<SID>), loaded once.
+/// The user's account picture (Windows keeps it under Public\AccountPictures\<SID>), loaded once off the UI thread.
 unsafe fn avatar() -> *mut GpImage {
-    if let Some(p) = AVATAR.get() {
-        return p as *mut GpImage;
-    }
-    let mut img: *mut GpImage = null_mut();
-    if let Some(f) = avatar_file() {
-        let mut bmp: *mut GpBitmap = null_mut();
-        if GdipCreateBitmapFromFile(wide(&f).as_ptr(), &mut bmp) == 0 {
-            img = bmp as *mut GpImage;
+    match AVATAR_PTR.load(Relaxed) {
+        0 => {
+            if AVATAR_PTR.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
+                std::thread::spawn(|| unsafe {
+                    let mut img: *mut GpImage = null_mut();
+                    if let Some(f) = avatar_file() {
+                        let mut bmp: *mut GpBitmap = null_mut();
+                        if GdipCreateBitmapFromFile(wide(&f).as_ptr(), &mut bmp) == 0 {
+                            img = bmp as *mut GpImage;
+                        }
+                    }
+                    AVATAR_PTR.store(if img.is_null() { 2 } else { img as usize }, Relaxed);
+                    super::invalidate_open_fly();
+                });
+            }
+            null_mut()
         }
+        1 | 2 => null_mut(),
+        p => p as *mut GpImage,
     }
-    AVATAR.set(Some(img as usize));
-    img
 }
 
 fn avatar_file() -> Option<String> {
@@ -283,7 +295,7 @@ pub(super) unsafe fn run(a: Act) -> bool {
         Act::W12Run(_, i) => run_app(i),
         Act::W12Card(0) => toggle(Kind::Cal),
         Act::W12Card(_) => {
-            match FILE.with_borrow(|f| f.clone()) {
+            match LAST_FILE.lock().unwrap().clone() {
                 Some((path, _)) => open(&wide(&path)),
                 None => open(&wide(&crate::w12::explorer_cmd())),
             }
@@ -614,7 +626,7 @@ pub(super) unsafe fn paint(dc: HDC, cr: RECT) {
         SelectObject(dc, f_small);
         text(dc, &status, RECT { left: ca.left + sc(16), top: ca.top + sc(56), right: ca.right - sc(16), bottom: ca.top + sc(74) }, dim, DT_LEFT);
 
-        let file = FILE.with_borrow(|f| f.clone());
+        let file = LAST_FILE.lock().unwrap().clone();
         SelectObject(dc, f_txt);
         text(dc, t!("Продолжить с того места", "Pick up where you left off", ja: "前回の続きから", pt: "Continue de onde parou", zh: "从上次离开的地方继续"), RECT { left: cb.left + sc(16), top: cb.top + sc(12), right: cb.right - sc(16), bottom: cb.top + sc(34) }, ink, DT_LEFT);
         SelectObject(dc, f_semi);
