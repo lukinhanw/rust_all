@@ -75,8 +75,12 @@ thread_local! {
 
 unsafe fn load_card_icon(w: HWND) -> HICON {
     let exe = exe_of(w);
-    if winrust_common::style::style() == winrust_common::style::Style::W12 && crate::w12::is_explorer(&exe) {
-        let ic = crate::w12::explorer_icon(sc(48));
+    if crate::w12::is_explorer(&exe) {
+        let ic = match winrust_common::style::style() {
+            winrust_common::style::Style::W12 => crate::w12::explorer_icon(sc(48)),
+            winrust_common::style::Style::SuperWxp => crate::wxp::explorer_icon(sc(48)),
+            _ => null_mut(),
+        };
         if !ic.is_null() {
             return CopyIcon(ic); // the popup frees its copies
         }

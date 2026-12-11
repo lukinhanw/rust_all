@@ -371,6 +371,7 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows in the order they appeared (preview arrows swap two)
     static BAR_SLOTS: RefCell<Vec<SlotId>> = const { RefCell::new(Vec::new()) }; // unified left-to-right button order (pins + open windows)
+    static BTN_SLOTS: RefCell<Vec<SlotId>> = const { RefCell::new(Vec::new()) }; // displayed SlotId per primary button (BTNS[1..primary])
     static BAR_DRAG: Cell<Option<BarDrag>> = const { Cell::new(None) };
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
@@ -1883,14 +1884,38 @@ fn refresh_buttons() {
         slots.clone()
     });
     raw_slots.sort_by_key(|(id, _)| ordered_ids.iter().position(|x| x == id).unwrap_or(usize::MAX));
+    let wxp = style() == i18n::style::Style::SuperWxp;
+    if wxp {
+        partition_closed_pins_left(&mut raw_slots, |(_, b)| !b.wins.is_empty());
+    }
+    let mut btn_slots: Vec<SlotId> = raw_slots.iter().map(|(id, _)| id.clone()).collect();
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 }];
     btns.extend(raw_slots.into_iter().map(|(_, b)| b));
     let mut primary = btns.len();
     if opt(Opt::OwnMonitor) != 0 && second::enabled() {
         let of = |w: HWND| unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) } as isize;
         let main = unsafe { MonitorFromWindow(BAR.load(Relaxed) as HWND, MONITOR_DEFAULTTOPRIMARY) } as isize;
+        btn_slots = btns
+            .iter()
+            .skip(1)
+            .zip(btn_slots)
+            .filter(|(b, _)| b.pin.is_some() || b.wins.iter().any(|&w| of(w) == main))
+            .map(|(_, id)| id)
+            .collect();
         (btns, primary) = by_monitor(btns, main, of);
+        if wxp && btn_slots.len() == primary.saturating_sub(1) {
+            let tail = btns.split_off(primary);
+            let mut paired: Vec<(Btn, SlotId)> = btns.drain(1..).zip(btn_slots).collect();
+            partition_closed_pins_left(&mut paired, |(b, _)| !b.wins.is_empty());
+            btn_slots = Vec::with_capacity(paired.len());
+            for (b, id) in paired {
+                btns.push(b);
+                btn_slots.push(id);
+            }
+            btns.extend(tail);
+        }
     }
+    BTN_SLOTS.set(btn_slots);
     PRIMARY_N.set(primary);
     BTNS.set(btns);
 }
@@ -2337,6 +2362,29 @@ fn move_slot(slots: &mut Vec<SlotId>, src: usize, dst: usize) -> bool {
     true
 }
 
+/// Stable partition: puts closed pinned items (`is_open == false`) before open items (`is_open == true`).
+fn partition_closed_pins_left<T>(items: &mut [T], is_open: impl Fn(&T) -> bool) {
+    items.sort_by_key(|item| is_open(item) as u8);
+}
+
+/// Allowed 1-based drag index range `(min_idx, max_idx)` for button `btn`.
+/// In Super WXP, closed pins reorder among closed pins on the left, and open windows among open windows on the right.
+fn drag_bounds_for_btn(wxp: bool, open_flags: &[bool], btn: usize) -> (usize, usize) {
+    let n = open_flags.len();
+    if n == 0 {
+        return (1, 0);
+    }
+    if !wxp {
+        return (1, n);
+    }
+    let closed_n = open_flags.iter().take_while(|&&open| !open).count();
+    if btn <= closed_n {
+        (1, closed_n)
+    } else {
+        (closed_n + 1, n)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BarDrag {
     btn: usize,
@@ -2387,8 +2435,20 @@ unsafe fn btn_bounds(hwnd: HWND) -> Vec<(usize, i32, i32)> {
 }
 
 unsafe fn move_bar_btn(src: usize, dst: usize) -> bool {
-    let (Some(s), Some(d)) = (src.checked_sub(1), dst.checked_sub(1)) else { return false };
-    let moved = BAR_SLOTS.with_borrow_mut(|slots| move_slot(slots, s, d));
+    let (Some(s_id), Some(d_id)) = BTN_SLOTS.with_borrow(|bs| {
+        (
+            src.checked_sub(1).and_then(|i| bs.get(i).cloned()),
+            dst.checked_sub(1).and_then(|i| bs.get(i).cloned()),
+        )
+    }) else {
+        return false;
+    };
+    let moved = BAR_SLOTS.with_borrow_mut(|slots| {
+        let (Some(s), Some(d)) = (slots.iter().position(|x| *x == s_id), slots.iter().position(|x| *x == d_id)) else {
+            return false;
+        };
+        move_slot(slots, s, d)
+    });
     if moved {
         refresh_buttons();
     }
@@ -3112,11 +3172,20 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 }
                 continue;
             }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
+            let ic = if style() == Style::SuperWxp && wxp::is_explorer_btn(b) {
+                wxp::explorer_icon(icon_px().max(sc(32)))
+            } else {
+                null_mut()
             };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let ic = if !ic.is_null() {
+                ic
+            } else {
+                let ic = match b.pin {
+                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                    None => b.icon,
+                };
+                if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic } // a pin whose icon failed to load (#91)
+            };
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
@@ -3442,11 +3511,20 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 continue;
             }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
+            let ic = if style() == Style::SuperWxp && wxp::is_explorer_btn(b) {
+                wxp::explorer_icon(icon_px().max(sc(32)))
+            } else {
+                null_mut()
             };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let ic = if !ic.is_null() {
+                ic
+            } else {
+                let ic = match b.pin {
+                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                    None => b.icon,
+                };
+                if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic } // a pin whose icon failed to load (#91)
+            };
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
             let base = icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key));
@@ -4727,8 +4805,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     thumbs::hide_preview();
                 }
                 if d.moved {
-                    let btn_n = BTNS.with_borrow(|b| b.len());
-                    let (min_idx, max_idx) = (1, btn_n.saturating_sub(1));
+                    let open_flags: Vec<bool> = BTNS.with_borrow(|b| {
+                        b.iter().skip(1).take(primary_n().saturating_sub(1)).map(|x| !x.wins.is_empty()).collect()
+                    });
+                    let (min_idx, max_idx) = drag_bounds_for_btn(style() == i18n::style::Style::SuperWxp, &open_flags, d.btn);
                     if min_idx < max_idx {
                         let bounds = btn_bounds(hwnd);
                         let next = drag_step(&bounds, d.btn, pos, min_idx, max_idx);
@@ -5335,6 +5415,29 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod wxp_pin_order_tests {
+    use super::{drag_bounds_for_btn, partition_closed_pins_left};
+
+    #[test]
+    fn closed_pins_stay_left_with_relative_order_preserved() {
+        let mut items = [("a", true), ("p1", false), ("b", true), ("p2", false), ("p3", false)];
+        partition_closed_pins_left(&mut items, |&(_, open)| open);
+        assert_eq!(items, [("p1", false), ("p2", false), ("p3", false), ("a", true), ("b", true)]);
+    }
+
+    #[test]
+    fn drag_bounds_separate_closed_pins_from_open_tabs_in_wxp() {
+        let flags = [false, false, true, true, true];
+        assert_eq!(drag_bounds_for_btn(true, &flags, 1), (1, 2));
+        assert_eq!(drag_bounds_for_btn(true, &flags, 2), (1, 2));
+        assert_eq!(drag_bounds_for_btn(true, &flags, 3), (3, 5));
+        assert_eq!(drag_bounds_for_btn(true, &flags, 5), (3, 5));
+        assert_eq!(drag_bounds_for_btn(false, &flags, 2), (1, 5));
+        assert_eq!(drag_bounds_for_btn(true, &[], 1), (1, 0));
     }
 }
 

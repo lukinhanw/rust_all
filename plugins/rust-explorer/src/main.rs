@@ -2789,9 +2789,10 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 
 thread_local! {
     static W12_ICONS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0, 0]) }; // big, small
+    static WXP_ICONS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0, 0]) }; // big, small
 }
 
-/// The window's icon (title bar, Alt+Tab, the bar): the W12 style's own File Explorer icon, else the program's.
+/// The window's icon (title bar, Alt+Tab, the bar): the W12 / Super WXP style's own File Explorer icon, else the program's.
 unsafe fn app_icon(h: HWND) {
     unsafe {
         let [big, small] = if w12::on() {
@@ -2799,6 +2800,13 @@ unsafe fn app_icon(h: HWND) {
             if ic[0] == 0 {
                 ic = [winrust_common::w12icon::explorer(ui::sc(32)) as isize, winrust_common::w12icon::explorer(ui::sc(16)) as isize];
                 W12_ICONS.set(ic);
+            }
+            ic
+        } else if winrust_common::style::style() == winrust_common::style::Style::SuperWxp {
+            let mut ic = WXP_ICONS.get();
+            if ic[0] == 0 {
+                ic = [winrust_common::w12icon::explorer_wxp(ui::sc(32)) as isize, winrust_common::w12icon::explorer_wxp(ui::sc(16)) as isize];
+                WXP_ICONS.set(ic);
             }
             ic
         } else {

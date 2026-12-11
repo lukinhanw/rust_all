@@ -24,6 +24,28 @@ pub(crate) struct WxpLayout {
 thread_local! {
     // Button key -> (pos, vel, last_ms) for spring expand/collapse bounce animation
     static EXP: RefCell<HashMap<isize, (f32, f32, u64)>> = RefCell::new(HashMap::new());
+    static WXP_EXP_ICONS: RefCell<HashMap<i32, isize>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) unsafe fn explorer_icon(px: i32) -> HICON {
+    let px = px.max(16);
+    if let Some(h) = WXP_EXP_ICONS.with_borrow(|m| m.get(&px).copied()) {
+        return h as HICON;
+    }
+    let ic = winrust_common::w12icon::explorer_wxp(px);
+    if !ic.is_null() {
+        WXP_EXP_ICONS.with_borrow_mut(|m| m.insert(px, ic as isize));
+    }
+    ic
+}
+
+pub(crate) unsafe fn is_explorer_btn(b: &Btn) -> bool {
+    if let Some(p) = b.pin {
+        if PINS.with_borrow(|pins| pins.get(p).is_some_and(|pin| w12::is_explorer(&pin.target))) {
+            return true;
+        }
+    }
+    b.wins.iter().any(|&w| w12::is_explorer(&exe_of(w)))
 }
 
 fn btn_key(b: &Btn) -> isize {
@@ -730,11 +752,21 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                     GdipDeletePath(dp);
                 }
 
-                let ic = match b.pin {
-                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                    None => b.icon,
+                let ic = if is_explorer_btn(b) {
+                    let wxp_ic = explorer_icon(icon_px().max(sc(32)));
+                    if !wxp_ic.is_null() { wxp_ic } else { null_mut() }
+                } else {
+                    null_mut()
                 };
-                let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
+                let ic = if !ic.is_null() {
+                    ic
+                } else {
+                    let ic = match b.pin {
+                        Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                        None => b.icon,
+                    };
+                    if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }
+                };
                 let bw = right - left;
                 let key = btn_key(b);
                 let pop = 0.55 + 0.45 * appear(key);

@@ -2201,12 +2201,34 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     if sel {
                         fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, rgb(180, 234, 255), sc(3));
                     }
-                    let ic = ICONS.with_borrow_mut(|m| {
+                    thread_local! {
+                        static WXP_EXP_LNK: RefCell<HashMap<Vec<u16>, bool>> = RefCell::new(HashMap::new());
+                    }
+                    let is_exp = WXP_EXP_LNK.with_borrow_mut(|m| {
                         *m.entry(app.1.clone()).or_insert_with(|| {
-                            let t = lnk_target(&app.1);
-                            lnk_icon(&app.1, &t)
+                            w12::is_explorer(&wstr(&app.1)) || w12::is_explorer(&lnk_target(&app.1))
                         })
                     });
+                    let ic = if is_exp {
+                        let wxp_ic = wxp::explorer_icon(sc(32));
+                        if !wxp_ic.is_null() {
+                            wxp_ic
+                        } else {
+                            ICONS.with_borrow_mut(|m| {
+                                *m.entry(app.1.clone()).or_insert_with(|| {
+                                    let t = lnk_target(&app.1);
+                                    lnk_icon(&app.1, &t)
+                                })
+                            })
+                        }
+                    } else {
+                        ICONS.with_borrow_mut(|m| {
+                            *m.entry(app.1.clone()).or_insert_with(|| {
+                                let t = lnk_target(&app.1);
+                                lnk_icon(&app.1, &t)
+                            })
+                        })
+                    };
                     let isz = sc(26);
                     if !ic.is_null() {
                         DrawIconEx(dc, rc.left + sc(10), (rc.top + rc.bottom - isz) / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
