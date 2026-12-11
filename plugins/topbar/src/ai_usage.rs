@@ -336,6 +336,13 @@ fn agy_exe_path() -> PathBuf {
             return candidate;
         }
     }
+    // the Antigravity CLI installer also puts it in ~\.gemini\bin, which is not always on PATH
+    if let Some(home) = home_dir() {
+        let candidate = home.join(".gemini").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
     PathBuf::from("agy.exe")
 }
 
