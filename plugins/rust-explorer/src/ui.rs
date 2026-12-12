@@ -1485,7 +1485,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     if !edit.is_null() && GetParent(edit) != chrome { SetParent(edit, chrome); place_edit(chrome); }
     if wxp::on() {
         let nw = if on { sc(wxp::NAV_W) } else { 0 };
-        let rw = if cw >= sc(920) { sc(wxp::RIGHT_W) } else { 0 };
+        let rw = if wxp::right_panel_on(cw) { sc(wxp::RIGHT_W) } else { 0 };
         let top = sc(wxp::CHROME_H);
         let crumb = sc(wxp::CRUMB_H);
         let status = if crate::pick::on() { 0 } else { sc(wxp::STATUS_H) };

@@ -547,6 +547,7 @@ pub unsafe fn paint_chrome(
         let f_title = ui::font(14, 600, ui::ui_face()) as HFONT;
         SelectObject(dc, f_title);
         ui::text(dc, &crate::pick::title(), rc(sc(34), 0, l.caps[0].left - sc(12), title_h), white, DT_LEFT);
+        SelectObject(dc, f_small);
         DeleteObject(f_title);
     } else {
         for (i, t) in l.tabs.iter().enumerate() {
@@ -575,6 +576,7 @@ pub unsafe fn paint_chrome(
     }
 
     // Caption glyphs
+    SelectObject(dc, f_small);
     for (i, c) in l.caps.iter().enumerate() {
         let gch = match i {
             0 => "\u{E921}",
@@ -802,7 +804,7 @@ const TASK_STEP: i32 = 38;
 const CARD_H: i32 = CARD_HDR_H + CARD_PAD_Y + TASK_STEP * 2 + TASK_H + CARD_PAD_Y; // 168
 const CARD_GAP: i32 = 18;
 
-fn right_panel_on(cw: i32) -> bool {
+pub fn right_panel_on(cw: i32) -> bool {
     cw >= sc(920) && !crate::pick::on()
 }
 

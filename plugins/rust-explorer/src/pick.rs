@@ -107,10 +107,46 @@ pub fn bar_h() -> i32 {
     if on() { ui::sc(88) } else { 0 }
 }
 
+fn localize_stock_title(raw: &str) -> Option<&'static str> {
+    let cleaned = raw.replace('&', "");
+    let key = cleaned.trim().trim_end_matches(['.', ':']).trim().to_ascii_lowercase();
+    Some(match key.as_str() {
+        "open file" | "open files" => {
+            t!("Открыть файл", "Open File", ja: "ファイルを開く", pt: "Abrir arquivo", zh: "打开文件")
+        }
+        "open folder" => {
+            t!("Открыть папку", "Open Folder", ja: "フォルダーを開く", pt: "Abrir pasta", zh: "打开文件夹")
+        }
+        "select folder" | "choose folder" | "pick folder" => {
+            t!("Выбор папки", "Select Folder", ja: "フォルダーの選択", pt: "Selecionar pasta", zh: "选择文件夹")
+        }
+        "save file" | "save as" => {
+            t!("Сохранить как", "Save As", ja: "名前を付けて保存", pt: "Salvar como", zh: "另存为")
+        }
+        "add folder to workspace" => {
+            t!("Добавить папку в рабочую область", "Add Folder to Workspace", ja: "ワークスペースにフォルダーを追加", pt: "Adicionar pasta ao espaço de trabalho", zh: "将文件夹添加到工作区")
+        }
+        "open" => t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开"),
+        "save" => t!("Сохранить", "Save", ja: "保存", pt: "Salvar", zh: "保存"),
+        _ => return None,
+    })
+}
+
+fn localize_filter_name(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "all files (*.*)" => t!("Все файлы (*.*)", "All Files (*.*)", ja: "すべてのファイル (*.*)", pt: "Todos os arquivos (*.*)", zh: "所有文件 (*.*)").into(),
+        "all files" => t!("Все файлы", "All Files", ja: "すべてのファイル", pt: "Todos os arquivos", zh: "所有文件").into(),
+        _ => name.to_string(),
+    }
+}
+
 pub fn title() -> String {
     with_state(|s| {
-        if !s.req.title.trim().is_empty() {
-            return s.req.title.clone();
+        let raw = s.req.title.trim();
+        if !raw.is_empty() {
+            return localize_stock_title(raw)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw.to_string());
         }
         match s.req.kind {
             PickKind::OpenFolder => t!("Выбор папки", "Select Folder", ja: "フォルダーの選択", pt: "Selecionar pasta", zh: "选择文件夹").into(),
@@ -121,10 +157,33 @@ pub fn title() -> String {
     .unwrap_or_default()
 }
 
+fn localize_stock_label(raw: &str) -> Option<&'static str> {
+    let cleaned = raw.replace('&', "");
+    let key = cleaned.trim().trim_end_matches(['.', ':']).trim().to_ascii_lowercase();
+    Some(match key.as_str() {
+        "select folder" | "choose folder" | "pick folder" | "open folder" => {
+            t!("Выбрать папку", "Select Folder", ja: "フォルダーの選択", pt: "Selecionar pasta", zh: "选择文件夹")
+        }
+        "select" | "choose" => t!("Выбрать", "Select", ja: "選択", pt: "Selecionar", zh: "选择"),
+        "open" => t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开"),
+        "save" | "save as" => t!("Сохранить", "Save", ja: "保存", pt: "Salvar", zh: "保存"),
+        "add" => t!("Добавить", "Add", ja: "追加", pt: "Adicionar", zh: "添加"),
+        "add folder" => t!("Добавить папку", "Add Folder", ja: "フォルダーを追加", pt: "Adicionar pasta", zh: "添加文件夹"),
+        "cancel" => t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消"),
+        "close" => t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭"),
+        "folder" => t!("Папка:", "Folder:", ja: "フォルダー:", pt: "Pasta:", zh: "文件夹:"),
+        "file name" | "filename" => t!("Имя файла:", "File name:", ja: "ファイル名:", pt: "Nome:", zh: "文件名:"),
+        _ => return None,
+    })
+}
+
 pub fn ok_label() -> String {
     with_state(|s| {
-        if !s.req.ok_label.trim().is_empty() {
-            return s.req.ok_label.replace('&', "");
+        let raw = s.req.ok_label.trim();
+        if !raw.is_empty() {
+            return localize_stock_label(raw)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw.replace('&', ""));
         }
         match s.req.kind {
             PickKind::OpenFolder => t!("Выбрать папку", "Select Folder", ja: "フォルダーの選択", pt: "Selecionar pasta", zh: "选择文件夹").into(),
@@ -137,18 +196,24 @@ pub fn ok_label() -> String {
 
 pub fn cancel_label() -> String {
     with_state(|s| {
-        if !s.req.cancel_label.trim().is_empty() {
-            return s.req.cancel_label.replace('&', "");
+        let raw = s.req.cancel_label.trim();
+        if !raw.is_empty() {
+            return localize_stock_label(raw)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw.replace('&', ""));
         }
         t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消").into()
     })
-    .unwrap_or_else(|| "Cancel".into())
+    .unwrap_or_else(|| t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消").into())
 }
 
 pub fn file_name_label() -> String {
     with_state(|s| {
-        if !s.req.file_name_label.trim().is_empty() {
-            return s.req.file_name_label.replace('&', "");
+        let raw = s.req.file_name_label.trim();
+        if !raw.is_empty() {
+            return localize_stock_label(raw)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw.replace('&', ""));
         }
         if s.req.kind == PickKind::OpenFolder {
             t!("Папка:", "Folder:", ja: "フォルダー:", pt: "Pasta:", zh: "文件夹:").into()
@@ -159,10 +224,9 @@ pub fn file_name_label() -> String {
     .unwrap_or_else(|| "Nome:".into())
 }
 
-pub fn initial_dir() -> PathBuf {
-    let dir = with_state(|s| s.req.initial_dir.clone()).unwrap_or_default();
+fn resolve_initial_dir(dir: &str) -> PathBuf {
     if !dir.is_empty() {
-        let p = PathBuf::from(&dir);
+        let p = PathBuf::from(dir);
         if p.is_dir() {
             return p;
         }
@@ -171,6 +235,11 @@ pub fn initial_dir() -> PathBuf {
         .filter(|p| p.is_dir())
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir()))
         .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+pub fn initial_dir() -> PathBuf {
+    let dir = with_state(|s| s.req.initial_dir.clone()).unwrap_or_default();
+    resolve_initial_dir(&dir)
 }
 
 pub fn active_filter() -> Option<FilterSpec> {
@@ -223,6 +292,7 @@ pub unsafe fn center_over_owner(win: HWND) {
     let x = cx.clamp(wa.left, (wa.right - w).max(wa.left));
     let y = cy.clamp(wa.top, (wa.bottom - h).max(wa.top));
     SetWindowPos(win, ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
+    SetForegroundWindow(win);
 }
 
 fn leaf_name(p: &Path) -> String {
@@ -603,7 +673,7 @@ fn bar_layout(cw: i32, ch: i32, has_filters: bool) -> BarLayout {
     let btn_y1 = ch - ui::sc(10);
     let btn_y0 = btn_y1 - btn_h;
     let cancel_w = ui::sc(104);
-    let ok_w = ui::sc(138);
+    let ok_w = ui::sc(152);
     let cancel_btn = rc(cw - pad - cancel_w, btn_y0, cw - pad, btn_y1);
     let ok_btn = rc(cancel_btn.left - ui::sc(10) - ok_w, btn_y0, cancel_btn.left - ui::sc(10), btn_y1);
     let status_rect = rc(pad, btn_y0, (ok_btn.left - ui::sc(12)).max(pad), btn_y1);
@@ -657,7 +727,7 @@ pub unsafe fn create_bar(main: HWND, inst: HINSTANCE) {
         if !s.req.initial_name.is_empty() {
             s.req.initial_name.clone()
         } else if s.req.kind == PickKind::OpenFolder {
-            leaf_name(&initial_dir())
+            leaf_name(&resolve_initial_dir(&s.req.initial_dir))
         } else {
             String::new()
         }
@@ -783,7 +853,12 @@ unsafe fn paint_bar(hwnd: HWND) {
         let hf = !s.req.filters.is_empty() && s.req.kind != PickKind::OpenFolder;
         let fl = if hf {
             let idx = s.filter_index.saturating_sub(1) as usize;
-            s.req.filters.get(idx).or_else(|| s.req.filters.first()).map(|f| f.name.clone()).unwrap_or_default()
+            s.req
+                .filters
+                .get(idx)
+                .or_else(|| s.req.filters.first())
+                .map(|f| localize_filter_name(&f.name))
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -911,7 +986,11 @@ unsafe fn paint_bar(hwnd: HWND) {
     }
 
     let item_count = ST.with(|c| c.try_borrow().map_or(0, |st| st.rows.iter().filter(|r| !r.hdr).count()));
-    let status_txt = tf!("{} itens", "{} items", ja: "{} 個の項目", pt: "{} itens", zh: "{} 个项目", item_count);
+    let status_txt = if item_count == 1 {
+        t!("1 объект", "1 item", ja: "1 個の項目", pt: "1 item", zh: "1 个项目").to_string()
+    } else {
+        tf!("{} объектов", "{} items", ja: "{} 個の項目", pt: "{} itens", zh: "{} 个项目", item_count)
+    };
     SelectObject(dc, f_txt as HGDIOBJ);
     ui::text(dc, &status_txt, l.status_rect, dim_ink, DT_LEFT);
 
@@ -939,7 +1018,7 @@ unsafe fn open_filter_menu(bar: HWND, pill: RECT) {
     let m = CreatePopupMenu();
     for (i, f) in filters.0.iter().enumerate() {
         let mark = if (i as u32 + 1) == filters.1 { menu::Mark::Dot } else { menu::Mark::None };
-        menu::add(m, i + 1, &f.name, None, None, mark);
+        menu::add(m, i + 1, &localize_filter_name(&f.name), None, None, mark);
     }
     let mut pt = POINT { x: pill.left, y: pill.top };
     ClientToScreen(bar, &mut pt);
@@ -1072,5 +1151,25 @@ mod tests {
     #[test]
     fn multi_names_parses_quoted_and_unquoted_tokens() {
         assert_eq!(parse_multi_names(r#""a b.txt" "c.rs" plain.md"#), vec!["a b.txt", "c.rs", "plain.md"]);
+    }
+
+    #[test]
+    fn resolve_initial_dir_picks_existing_dir_without_locking_state() {
+        let tmp = std::env::temp_dir();
+        let resolved = resolve_initial_dir(&tmp.to_string_lossy());
+        assert_eq!(resolved, tmp);
+        assert_eq!(leaf_name(&resolved), tmp.file_name().unwrap().to_string_lossy());
+    }
+
+    #[test]
+    fn stock_dialog_labels_localize_and_custom_labels_pass_through() {
+        assert!(localize_stock_label("&Select folder").is_some());
+        assert!(localize_stock_label("  &Cancel  ").is_some());
+        assert!(localize_stock_label("Folder:").is_some());
+        assert_eq!(localize_stock_label("Custom Action"), None);
+        assert!(localize_stock_title("Open File").is_some());
+        assert!(localize_stock_title("Open Folder").is_some());
+        assert_eq!(localize_stock_title("My Custom Title"), None);
+        assert_ne!(localize_filter_name("All Files (*.*)"), "");
     }
 }
