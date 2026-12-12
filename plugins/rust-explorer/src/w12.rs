@@ -183,14 +183,19 @@ pub struct ChromeLayout {
 
 pub fn chrome_layout(cw: i32, n: usize) -> ChromeLayout {
     let caps: Vec<RECT> = (0..3).map(|i| rc(cw - (3 - i) * sc(46), 0, cw - (2 - i) * sc(46), sc(38))).collect();
-    let n = n.max(1) as i32;
-    let room = (caps[0].left - sc(20) - sc(44)).max(sc(100));
-    let tw = (room / n - sc(4)).clamp(sc(80), sc(240));
-    let (ty0, ty1) = (sc(6), sc(TITLE_H - 4));
-    let tabs: Vec<RECT> = (0..n).map(|i| { let x = sc(10) + i * (tw + sc(4)); rc(x, ty0, x + tw, ty1) }).collect();
-    let close = tabs.iter().map(|t| { let m = (t.top + t.bottom) / 2; rc(t.right - sc(30), m - sc(12), t.right - sc(6), m + sc(12)) }).collect();
-    let px = tabs.last().map_or(sc(10), |t| t.right + sc(6));
-    let plus = rc(px, ty0 + sc(2), px + sc(34), ty1 - sc(2));
+    let (tabs, close, plus) = if crate::pick::on() {
+        (vec![], vec![], rc(0, 0, 0, 0))
+    } else {
+        let n = n.max(1) as i32;
+        let room = (caps[0].left - sc(20) - sc(44)).max(sc(100));
+        let tw = (room / n - sc(4)).clamp(sc(80), sc(240));
+        let (ty0, ty1) = (sc(6), sc(TITLE_H - 4));
+        let tabs: Vec<RECT> = (0..n).map(|i| { let x = sc(10) + i * (tw + sc(4)); rc(x, ty0, x + tw, ty1) }).collect();
+        let close = tabs.iter().map(|t| { let m = (t.top + t.bottom) / 2; rc(t.right - sc(30), m - sc(12), t.right - sc(6), m + sc(12)) }).collect();
+        let px = tabs.last().map_or(sc(10), |t| t.right + sc(6));
+        let plus = rc(px, ty0 + sc(2), px + sc(34), ty1 - sc(2));
+        (tabs, close, plus)
+    };
 
     let bar = rc(sc(10), sc(TITLE_H), cw - sc(10), sc(CHROME_H - 8));
     let (by0, by1) = (bar.top + sc(6), bar.bottom - sc(6));
@@ -247,24 +252,29 @@ pub unsafe fn paint_chrome(dc: HDC, cr: RECT, labels: &[String], active: usize, 
     let (f_txt, f_bold, f_glyph, f_small) = (ui::font(13, 400, ui::ui_face()) as HFONT, ui::font(13, 600, ui::ui_face()) as HFONT, ui::font(16, 400, winrust_common::style::icon_face()) as HFONT, ui::font(10, 400, winrust_common::style::icon_face()) as HFONT);
     let tabs = ST.with(|c| c.try_borrow().map(|s| s.tabs.clone()).unwrap_or_default());
 
-    // tabs: the open one a white card, the others show on hover
-    for (i, t) in l.tabs.iter().enumerate() {
-        let on = i == active;
-        let th = ui::hv(ui::TAB + i as i32, hot == ui::TAB + i as i32 || hot == ui::CLOSE + i as i32);
-        if on { card(dc, *t, WHITE, sc(16)); } else if th > 0.01 { fill(dc, *t, mix(BG, WHITE, 0.7 * th), sc(16)); }
-        let g = tabs.get(i).map_or("\u{E8B7}", |p| glyph_of(p));
-        icon(dc, t.left + sc(22), (t.top + t.bottom) / 2, sc(20), g);
-        let c = l.close[i];
-        with_font(dc, if on { f_bold } else { f_txt }, labels.get(i).map_or("", |s| s.as_str()), rc(t.left + sc(40), t.top, c.left - sc(2), t.bottom), if on { INK } else { DIM }, DT_LEFT);
-        if on || th > 0.05 {
-            if hot == ui::CLOSE + i as i32 { fill(dc, c, HOVER, sc(10)); }
-            with_font(dc, f_small, "\u{E711}", c, DIM, DT_CENTER);
-        }
-    }
-    let pt = ui::hv(ui::PLUS, hot == ui::PLUS);
-    if pt > 0.01 { fill(dc, l.plus, mix(BG, WHITE, 0.8 * pt), sc(10)); }
     let f_plus = ui::font(12, 400, winrust_common::style::icon_face()) as HFONT;
-    with_font(dc, f_plus, "\u{E710}", l.plus, INK, DT_CENTER);
+    if crate::pick::on() {
+        icon(dc, sc(24), sc(TITLE_H) / 2, sc(20), "\u{E8B7}");
+        with_font(dc, f_bold, &crate::pick::title(), rc(sc(42), 0, l.caps[0].left - sc(10), sc(TITLE_H)), INK, DT_LEFT);
+    } else {
+        // tabs: the open one a white card, the others show on hover
+        for (i, t) in l.tabs.iter().enumerate() {
+            let on = i == active;
+            let th = ui::hv(ui::TAB + i as i32, hot == ui::TAB + i as i32 || hot == ui::CLOSE + i as i32);
+            if on { card(dc, *t, WHITE, sc(16)); } else if th > 0.01 { fill(dc, *t, mix(BG, WHITE, 0.7 * th), sc(16)); }
+            let g = tabs.get(i).map_or("\u{E8B7}", |p| glyph_of(p));
+            icon(dc, t.left + sc(22), (t.top + t.bottom) / 2, sc(20), g);
+            let c = l.close[i];
+            with_font(dc, if on { f_bold } else { f_txt }, labels.get(i).map_or("", |s| s.as_str()), rc(t.left + sc(40), t.top, c.left - sc(2), t.bottom), if on { INK } else { DIM }, DT_LEFT);
+            if on || th > 0.05 {
+                if hot == ui::CLOSE + i as i32 { fill(dc, c, HOVER, sc(10)); }
+                with_font(dc, f_small, "\u{E711}", c, DIM, DT_CENTER);
+            }
+        }
+        let pt = ui::hv(ui::PLUS, hot == ui::PLUS);
+        if pt > 0.01 { fill(dc, l.plus, mix(BG, WHITE, 0.8 * pt), sc(10)); }
+        with_font(dc, f_plus, "\u{E710}", l.plus, INK, DT_CENTER);
+    }
 
     // minimize, maximize / restore, close
     for (i, c) in l.caps.iter().enumerate() {
@@ -384,6 +394,7 @@ fn home_height(w: i32, n: usize) -> i32 {
 
 /// Where everything right of the pane sits; `x0` = the pane's width, `tiles` = Quick access tiles (0: no home page).
 pub fn frames(cw: i32, ch: i32, x0: i32, tiles: usize) -> Frames {
+    let ch = (ch - crate::pick::bar_h()).max(0);
     let top = sc(CHROME_H);
     let lx = if x0 > 0 { x0 + sc(4) } else { sc(10) };
     let sw = sc(SEARCH_W).min(((cw - lx) / 3).max(sc(140)));
@@ -391,7 +402,8 @@ pub fn frames(cw: i32, ch: i32, x0: i32, tiles: usize) -> Frames {
     let crumb = rc(lx, search.top, search.left - sc(8), search.bottom);
     let content = rc(lx, top + sc(CRUMB_H), cw - sc(10), (ch - sc(10)).max(top + sc(CRUMB_H)));
     let hh = if tiles > 0 { home_height(content.right - content.left, tiles) } else { 0 };
-    let list = rc(content.left + sc(6), content.top + sc(6) + hh, content.right - sc(6), (content.bottom - sc(STATUS_H)).max(content.top + sc(6) + hh));
+    let stat_h = if crate::pick::on() { 0 } else { sc(STATUS_H) };
+    let list = rc(content.left + sc(6), content.top + sc(6) + hh, content.right - sc(6), (content.bottom - stat_h).max(content.top + sc(6) + hh));
     Frames { crumb, search, content, list }
 }
 

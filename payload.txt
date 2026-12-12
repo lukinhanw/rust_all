@@ -7,6 +7,7 @@ rs-du.exe = target/release/rs-du.exe
 topbar.exe = target/release/topbar.exe
 reshell.exe = target/release/reshell.exe
 rust-explorer.exe = target/release/rust-explorer.exe
+rust-filedialog.dll = target/release/rust_filedialog.dll
 rs-shell.exe = target/release/rs-shell.exe
 wiztree.exe = target/release/wiztree.exe
 photoview.exe = target/release/photoview.exe

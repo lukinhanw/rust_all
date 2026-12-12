@@ -303,6 +303,53 @@ fn items_text(k: usize) -> String {
     }
 }
 
+/// Draws a small Windows-style shortcut arrow badge in the bottom-left corner of an icon.
+pub unsafe fn draw_link_badge(dc: HDC, x: i32, y: i32, _w: i32, h: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let bs = (h as f32 * 0.48).clamp(8.0, 22.0);
+    let bx = x as f32;
+    let by = y as f32 + h as f32 - bs;
+    let rad = (bs * 0.22).max(1.5);
+    let d = (rad * 2.0).min(bs).max(0.5);
+    let mut path: *mut GpPath = ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 && !path.is_null() {
+        GdipAddPathArc(path, bx, by, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, bx + bs - d, by, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, bx + bs - d, by + bs - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, bx, by + bs - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+        let mut br: *mut GpSolidFill = ptr::null_mut();
+        if GdipCreateSolidFill(0xFF_FFFFFF, &mut br) == 0 && !br.is_null() {
+            GdipFillPath(g, br as *mut GpBrush, path);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
+        let mut bpen: *mut GpPen = ptr::null_mut();
+        if GdipCreatePen1(0xFF_6C7A8C, (bs * 0.10).max(1.0), UnitPixel, &mut bpen) == 0 && !bpen.is_null() {
+            GdipDrawPath(g, bpen, path);
+            GdipDeletePen(bpen);
+        }
+        GdipDeletePath(path);
+    }
+    let mut apen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(0xFF_1868D8, (bs * 0.16).max(1.3), UnitPixel, &mut apen) == 0 && !apen.is_null() {
+        GdipSetPenStartCap(apen, LineCapRound);
+        GdipSetPenEndCap(apen, LineCapRound);
+        let (x0, y0) = (bx + bs * 0.26, by + bs * 0.74);
+        let (x1, y1) = (bx + bs * 0.72, by + bs * 0.28);
+        GdipDrawLine(g, apen, x0, y0, x1, y1);
+        GdipDrawLine(g, apen, bx + bs * 0.36, y1, x1, y1);
+        GdipDrawLine(g, apen, x1, bx * 0.0 + by + bs * 0.64, x1, y1);
+        GdipDeletePen(apen);
+    }
+    GdipDeleteGraphics(g);
+}
+
 /// The details rows, painted by hand (NM_CUSTOMDRAW of the list): a rounded accent pill with a marker for the selection,
 /// a soft one under the pointer, the name bright and the rest dimmed. The thumbnail view keeps the list's own drawing.
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
@@ -358,9 +405,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let r = rows.get_mut(i)?;
                 if r.icon < 0 && !r.hdr { r.icon = icon_of(&dir.join(&r.name), r.dir); }
                 let cut = !r.hdr && crate::sh::is_cut(&dir.join(&r.name));
-                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr, cut))
+                Some((r.name.clone(), r.dir, r.link, r.time, r.size, r.icon, r.hdr, cut))
             });
-            let Some((name, is_dir, time, size, icon, hdr, cut)) = row else { return CDRF_DODEFAULT as isize };
+            let Some((name, is_dir, is_link, time, size, icon, hdr, cut)) = row else { return CDRF_DODEFAULT as isize };
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let row_r = rc(0, r.top, cr.right, r.bottom);
@@ -411,6 +458,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 } else {
                     ImageList_Draw(himl as _, icon, dc, ix, iy, ILD_TRANSPARENT);
                 }
+                if is_link { draw_link_badge(dc, ix, iy, iw, ih); }
             }
             if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
             let (f_name, f_det) = FONTS.get();
@@ -423,7 +471,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             SelectObject(dc, f_det as HFONT);
             let dim = if lit { mix(0xFFFFFF, list_sel(), 0.25) } else if sel { mix(list_dim(), list_text(), 0.45) } else { list_dim() };
             text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
-            let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
+            let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text_row(&name, is_dir, is_link) };
             text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
             text(dc, &if is_dir { "--".to_string() } else { size_text(size) }, rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT);
             SelectObject(dc, of);
@@ -901,8 +949,9 @@ pub unsafe fn paint_status(h: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     let x0 = if NAV_ON.get() { sc(if w12::on() { w12::NAV_W } else if wxp::on() { wxp::NAV_W } else { NAV_W }) } else { 0 };
-    let strip = rc(x0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
-    if !wxp::on() && !w12::on() && (strip.right <= strip.left || strip.bottom <= strip.top) { EndPaint(h, &ps); return; }
+    let eff_bottom = (cr.bottom - crate::pick::bar_h()).max(0);
+    let strip = rc(x0, eff_bottom - sc(STATUS_H), cr.right, eff_bottom);
+    if !wxp::on() && !w12::on() && (crate::pick::on() || strip.right <= strip.left || strip.bottom <= strip.top) { EndPaint(h, &ps); return; }
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
     let old = SelectObject(dc, bmp);
     if !wxp::on() && !w12::on() {
@@ -1285,7 +1334,9 @@ pub fn nav_init(h: HWND) {
     if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
         v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
     }
-    v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
+    if !crate::pick::on() {
+        v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
+    }
     for p in pins() {
         if p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E8B7}", cap: None }); }
     }
@@ -1407,6 +1458,8 @@ pub fn nav_dirty() {
 /// The pane on the left the whole height (hidden when the window is narrow), the toolbar over the rest, the list under
 /// it, the path and status bars at the bottom.
 pub unsafe fn layout_children(cw: i32, ch: i32) {
+    crate::pick::place_bar(cw, ch);
+    let ch = (ch - crate::pick::bar_h()).max(0);
     let (chrome, list, n) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut(), 1), |s| (s.tab, s.list, s.tabs.len())));
     let nav = NAVWND.get() as HWND;
     let on = cw > sc(760);
@@ -1435,7 +1488,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
         let rw = if cw >= sc(920) { sc(wxp::RIGHT_W) } else { 0 };
         let top = sc(wxp::CHROME_H);
         let crumb = sc(wxp::CRUMB_H);
-        let status = sc(wxp::STATUS_H);
+        let status = if crate::pick::on() { 0 } else { sc(wxp::STATUS_H) };
         MoveWindow(chrome, 0, 0, cw, top, 1);
         MoveWindow(nav, 0, top, nw, (ch - top).max(0), 1);
         if !s.is_null() {

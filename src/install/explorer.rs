@@ -39,6 +39,10 @@ const MISSING_AUTO_RESTART_BACKUP: Tr = Tr(
 );
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
 pub(crate) const RX_FOLDERS: [&str; 3] = [r"HKCU\Software\Classes\Directory\shell\open", r"HKCU\Software\Classes\Folder\shell\open", r"HKCU\Software\Classes\Drive\shell\open"];
+pub(crate) const RX_FILEDIALOG_CLSIDS: [&str; 2] = [
+    r"HKCU\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}",
+    r"HKCU\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}",
+];
 
 // The original DWORDs are saved in the installer's HKLM state key before changing them.
 const RX_SVCS: [(&str, u32); 5] = [("PcaSvc", 4), ("InventorySvc", 4), ("lfsvc", 4), ("cbdhsvc", 4), ("DoSvc", 3)];
@@ -359,6 +363,37 @@ pub(crate) fn rx_installed() -> bool {
         || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
 }
 
+fn put_dll(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(dir) = dst.parent() {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with("rust-filedialog.old-") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    match fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(32) | Some(5)) && dst.exists() => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let old = dst.with_file_name(format!("rust-filedialog.old-{}-{ts}.dll", std::process::id()));
+            fs::rename(dst, &old).map_err(|re| format!("{}: {re}", dst.display()))?;
+            let old_w = wide(&old.to_string_lossy());
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                    old_w.as_ptr(),
+                    std::ptr::null(),
+                    windows_sys::Win32::Storage::FileSystem::MOVEFILE_DELAY_UNTIL_REBOOT,
+                );
+            }
+            put(src, dst)
+        }
+        Err(e) => Err(format!("{}: {e}", dst.display())),
+    }
+}
+
 pub(crate) fn rx_install() -> Result<(), String> {
     if !bar_dir().join("topbar.exe").is_file() {
         return Err(t!("сначала установите topbar: без него после отключения Explorer не будет панели", "install topbar first: without it there will be no bar after Explorer is disabled", ja: "先に topbar をインストールしてください。ないとエクスプローラーを無効にした後にバーがなくなります", pt: "instale a topbar primeiro: sem ela não haverá barra depois que o Explorer for desativado", zh: "请先安装 topbar：否则禁用 Explorer 后将没有任务栏").into());
@@ -367,7 +402,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
     let first_setup = setup_pending || (!rx_dir().join("rust-explorer.exe").is_file() && !has_snapshot);
-    with_payload(&["rust-explorer.exe", "rs-shell.exe"], |d| {
+    with_payload(&["rust-explorer.exe", "rs-shell.exe", "rust-filedialog.dll"], |d| {
         for n in ["rs-shell.exe", "rust-explorer.exe"] {
             let _ = run("taskkill", &["/f", "/im", n]); // an update: a running exe cannot be overwritten
         }
@@ -376,10 +411,15 @@ pub(crate) fn rx_install() -> Result<(), String> {
             run("reg", &["add", RX_STATE, "/f"])?;
             trim_write(RX_SETUP_PENDING, 1)?;
         }
-        let (fm, sh) = (rx_dir().join("rust-explorer.exe"), rx_dir().join("rs-shell.exe"));
+        let (fm, sh, fd_dll) = (
+            rx_dir().join("rust-explorer.exe"),
+            rx_dir().join("rs-shell.exe"),
+            rx_dir().join("rust-filedialog.dll"),
+        );
         put(&d.join("rust-explorer.exe"), &fm)?;
         super::put_icons(); // folder and file type icons
         put(&d.join("rs-shell.exe"), &sh)?;
+        put_dll(&d.join("rust-filedialog.dll"), &fd_dll)?;
         // folders and drives opened by other programs, the desktop, Win+R: rust-explorer. DelegateExecute is emptied on purpose:
         // while it is set, Windows ignores the command and uses Explorer's built-in handler.
         // Another file manager's verbs (Directory Opus, Total Commander) are exported first, once, and imported back on uninstall.
@@ -406,6 +446,11 @@ pub(crate) fn rx_install() -> Result<(), String> {
             let c = format!(r"{key}\command");
             run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
             run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
+        }
+        for clsid in RX_FILEDIALOG_CLSIDS {
+            let inproc = format!(r"{}\InprocServer32", i18n::reg::for_user(clsid, sid));
+            run("reg", &["add", &inproc, "/ve", "/t", "REG_SZ", "/d", &fd_dll.display().to_string(), "/f"])?;
+            run("reg", &["add", &inproc, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Apartment", "/f"])?;
         }
         // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
         // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
@@ -465,6 +510,11 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
     let _ = run("schtasks", &["/delete", "/tn", "rs-overlay", "/f"]);
     let _ = run("reg", &["delete", RX_SWITCH, "/f"]);
+    if let Ok(u) = init() {
+        for clsid in RX_FILEDIALOG_CLSIDS {
+            let _ = run("reg", &["delete", &i18n::reg::for_user(clsid, &u.sid), "/f"]);
+        }
+    }
     let folder_restore = restore_folder_bindings();
     for n in ["rs-shell.exe", "rust-explorer.exe"] {
         let _ = run("taskkill", &["/f", "/im", n]);

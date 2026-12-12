@@ -283,20 +283,25 @@ pub fn chrome_layout(cw: i32, n: usize) -> WxpChromeLayout {
         })
         .collect();
 
-    let tab_room = (caps[0].left - sc(16) - sc(32)).max(sc(80));
-    let n = n.max(1);
-    let tw = (tab_room / n as i32).min(sc(192)).max(sc(64));
-    let ty0 = sc(4);
-    let ty1 = sc(TITLE_H - 4);
-    let tabs: Vec<RECT> = (0..n as i32)
-        .map(|i| rc(sc(10) + i * (tw + sc(4)), ty0, sc(10) + i * (tw + sc(4)) + tw, ty1))
-        .collect();
-    let close: Vec<RECT> = tabs
-        .iter()
-        .map(|t| rc(t.right - sc(22), (t.top + t.bottom) / 2 - sc(9), t.right - sc(4), (t.top + t.bottom) / 2 + sc(9)))
-        .collect();
-    let px = tabs.last().map_or(sc(10), |t| t.right + sc(4));
-    let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
+    let (tabs, close, plus) = if crate::pick::on() {
+        (vec![], vec![], rc(0, 0, 0, 0))
+    } else {
+        let tab_room = (caps[0].left - sc(16) - sc(32)).max(sc(80));
+        let n = n.max(1);
+        let tw = (tab_room / n as i32).min(sc(192)).max(sc(64));
+        let ty0 = sc(4);
+        let ty1 = sc(TITLE_H - 4);
+        let tabs: Vec<RECT> = (0..n as i32)
+            .map(|i| rc(sc(10) + i * (tw + sc(4)), ty0, sc(10) + i * (tw + sc(4)) + tw, ty1))
+            .collect();
+        let close: Vec<RECT> = tabs
+            .iter()
+            .map(|t| rc(t.right - sc(22), (t.top + t.bottom) / 2 - sc(9), t.right - sc(4), (t.top + t.bottom) / 2 + sc(9)))
+            .collect();
+        let px = tabs.last().map_or(sc(10), |t| t.right + sc(4));
+        let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
+        (tabs, close, plus)
+    };
 
     // Row 2: Light sky-blue action bar
     let by0 = sc(TITLE_H + 5);
@@ -442,8 +447,11 @@ pub unsafe fn paint_chrome(
         GdipDrawLine(g, pen, 0.0, (title_h + bar_h - 1) as f32, w as f32, (title_h + bar_h - 1) as f32);
         GdipDeletePen(pen);
 
-        // Tabs
-        for (i, t) in l.tabs.iter().enumerate() {
+        // Tabs (or dialog title in picker mode)
+        if crate::pick::on() {
+            paint_xp_folder_sm(g, sc(20) as f32, title_h as f32 * 0.5, sc(16) as f32);
+        } else {
+            for (i, t) in l.tabs.iter().enumerate() {
             let on = i == active;
             let th = ui::hv(ui::TAB + i as i32, hot == ui::TAB + i as i32 || hot == ui::CLOSE + i as i32);
             if on {
@@ -466,6 +474,7 @@ pub unsafe fn paint_chrome(
                 );
             }
             paint_xp_folder_sm(g, t.left as f32 + sc(16) as f32, (t.top + t.bottom) as f32 * 0.5, sc(14) as f32);
+            }
         }
 
         // XP Caption buttons (Min, Max, Red Close)
@@ -533,30 +542,37 @@ pub unsafe fn paint_chrome(
     let slate = rgb(34, 52, 78);
     let dim_slate = rgb(138, 158, 184);
 
-    // Tab labels + close X + '+'
-    for (i, t) in l.tabs.iter().enumerate() {
-        let on = i == active;
-        let th = ui::hv(ui::TAB + i as i32, hot == ui::TAB + i as i32 || hot == ui::CLOSE + i as i32);
-        SelectObject(dc, f_txt);
-        ui::text(
-            dc,
-            &labels[i],
-            rc(t.left + sc(28), t.top, t.right - sc(24), t.bottom),
-            if on || th > 0.3 { white } else { rgb(216, 236, 255) },
-            DT_LEFT,
-        );
-        let c = l.close[i];
-        if hot == ui::CLOSE + i as i32 {
-            fill_a(dc, c, white, sc(5), 60);
+    // Tab labels + close X + '+' (or dialog title in picker mode)
+    if crate::pick::on() {
+        let f_title = ui::font(14, 600, ui::ui_face()) as HFONT;
+        SelectObject(dc, f_title);
+        ui::text(dc, &crate::pick::title(), rc(sc(34), 0, l.caps[0].left - sc(12), title_h), white, DT_LEFT);
+        DeleteObject(f_title);
+    } else {
+        for (i, t) in l.tabs.iter().enumerate() {
+            let on = i == active;
+            let th = ui::hv(ui::TAB + i as i32, hot == ui::TAB + i as i32 || hot == ui::CLOSE + i as i32);
+            SelectObject(dc, f_txt);
+            ui::text(
+                dc,
+                &labels[i],
+                rc(t.left + sc(28), t.top, t.right - sc(24), t.bottom),
+                if on || th > 0.3 { white } else { rgb(216, 236, 255) },
+                DT_LEFT,
+            );
+            let c = l.close[i];
+            if hot == ui::CLOSE + i as i32 {
+                fill_a(dc, c, white, sc(5), 60);
+            }
+            SelectObject(dc, f_small);
+            ui::text(dc, "\u{E711}", c, if on { white } else { rgb(206, 230, 255) }, DT_CENTER);
+        }
+        if hot == ui::PLUS {
+            fill_a(dc, l.plus, white, sc(6), 55);
         }
         SelectObject(dc, f_small);
-        ui::text(dc, "\u{E711}", c, if on { white } else { rgb(206, 230, 255) }, DT_CENTER);
+        ui::text(dc, "\u{E710}", l.plus, white, DT_CENTER);
     }
-    if hot == ui::PLUS {
-        fill_a(dc, l.plus, white, sc(6), 55);
-    }
-    SelectObject(dc, f_small);
-    ui::text(dc, "\u{E710}", l.plus, white, DT_CENTER);
 
     // Caption glyphs
     for (i, c) in l.caps.iter().enumerate() {
@@ -787,7 +803,7 @@ const CARD_H: i32 = CARD_HDR_H + CARD_PAD_Y + TASK_STEP * 2 + TASK_H + CARD_PAD_
 const CARD_GAP: i32 = 18;
 
 fn right_panel_on(cw: i32) -> bool {
-    cw >= sc(920)
+    cw >= sc(920) && !crate::pick::on()
 }
 
 fn task_rects(cw: i32) -> Vec<(RECT, usize)> {
@@ -872,11 +888,11 @@ pub unsafe fn paint_main(
     crumbs_parts: Vec<(String, PathBuf)>,
     status_line: &str,
 ) {
-    let (cw, ch) = (cr.right, cr.bottom);
+    let (cw, ch) = (cr.right, (cr.bottom - crate::pick::bar_h()).max(0));
     let rw = if right_panel_on(cw) { sc(RIGHT_W) } else { 0 };
     let top_y = sc(CHROME_H);
     let crumb_b = top_y + sc(CRUMB_H);
-    let stat_t = ch - sc(STATUS_H);
+    let stat_t = if crate::pick::on() { ch } else { ch - sc(STATUS_H) };
     let hot = MAIN_HOT.get();
 
     let mut g: *mut GpGraphics = ptr::null_mut();
@@ -891,8 +907,10 @@ pub unsafe fn paint_main(
         GdipDrawLine(g, pen, nw as f32, (crumb_b - 1) as f32, cw as f32, (crumb_b - 1) as f32);
 
         // Bottom status bar (light ice-blue)
-        fill_vgrad_rect(g, nw, stat_t, cw - nw, sc(STATUS_H), argb(rgb(236, 244, 254), 1.0), argb(rgb(224, 238, 252), 1.0));
-        GdipDrawLine(g, pen, nw as f32, stat_t as f32, cw as f32, stat_t as f32);
+        if !crate::pick::on() {
+            fill_vgrad_rect(g, nw, stat_t, cw - nw, sc(STATUS_H), argb(rgb(236, 244, 254), 1.0), argb(rgb(224, 238, 252), 1.0));
+            GdipDrawLine(g, pen, nw as f32, stat_t as f32, cw as f32, stat_t as f32);
+        }
 
         // Right XP Tasks Panel
         if rw > 0 {
@@ -1012,8 +1030,10 @@ pub unsafe fn paint_main(
     }
 
     // Status line
-    SelectObject(dc, f_txt);
-    ui::text(dc, status_line, rc(nw + sc(14), stat_t, cw - sc(14), ch), dim_ink, DT_LEFT);
+    if !crate::pick::on() {
+        SelectObject(dc, f_txt);
+        ui::text(dc, status_line, rc(nw + sc(14), stat_t, cw - sc(14), ch), dim_ink, DT_LEFT);
+    }
 
     let _ = dir;
     SelectObject(dc, of);

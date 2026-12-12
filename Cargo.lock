@@ -573,6 +573,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-filedialog"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "winrust-common",
+]
+
+[[package]]
 name = "rust-settings"
 version = "0.1.0"
 dependencies = [
